@@ -2,8 +2,12 @@
 
 #include "GOAPPlannerComponent.h"
 #include "AIController.h"
+#include "BrainComponent.h"
+#include "Perception/AIPerceptionComponent.h"
 #include "NavigationSystem.h"
 #include "Engine/World.h"
+#include "Engine/LatentActionManager.h"
+#include "TimerManager.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/DamageType.h"
 #include "Kismet/GameplayStatics.h"
@@ -663,6 +667,45 @@ bool UGOAPPlannerComponent::FireLineTraceShot(
 	}
 
 	return bHitTarget;
+}
+
+void UGOAPPlannerComponent::ShutdownAndDestroyAIController(AAIController* AIController)
+{
+	if (!IsValid(AIController))
+	{
+		return;
+	}
+
+	if (UWorld* World = AIController->GetWorld())
+	{
+		// 1. Wipe all active timers & latent actions (Delay, AIMoveTo, etc.) owned by this controller
+		World->GetTimerManager().ClearAllTimersForObject(AIController);
+		World->GetLatentActionManager().RemoveActionsForObject(AIController);
+	}
+
+	// 2. Stop BrainComponent (StateTree / BehaviorTree) if running
+	if (UBrainComponent* Brain = AIController->GetBrainComponent())
+	{
+		Brain->StopLogic(TEXT("BotDied"));
+		Brain->Deactivate();
+		Brain->SetComponentTickEnabled(false);
+	}
+
+	// 3. Forget all perception stimuli & deactivate AIPerceptionComponent
+	if (UAIPerceptionComponent* Perception = AIController->GetAIPerceptionComponent())
+	{
+		Perception->ForgetAll();
+		Perception->Deactivate();
+		Perception->SetComponentTickEnabled(false);
+	}
+
+	// 4. Stop movement, clear focus, disable tick, unpossess ragdoll pawn, and ACTUALLY destroy in C++
+	// (Note: Blueprint K2_DestroyActor is an intentional no-op on AController, whereas C++ Destroy() removes it!)
+	AIController->StopMovement();
+	AIController->ClearFocus(EAIFocusPriority::Gameplay);
+	AIController->SetActorTickEnabled(false);
+	AIController->UnPossess();
+	AIController->Destroy();
 }
 
 bool UGOAPPlannerComponent::BuildPlan(

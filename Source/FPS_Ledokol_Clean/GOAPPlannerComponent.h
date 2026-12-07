@@ -152,6 +152,15 @@ public:
 		FVector& OutImpactPoint
 	) const;
 
+	/**
+	 * Completely shuts down and destroys an AIController from C++ when its pawn dies.
+	 * (Blueprint's DestroyActor / AController::K2_DestroyActor is an intentional engine no-op,
+	 * so C++ Destroy() is required to actually remove the dead AIController from the scene,
+	 * along with clearing all timers, latent actions, perception stimuli, and brain logic.)
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Combat")
+	void ShutdownAndDestroyAIController(AAIController* AIController);
+
 private:
 	static bool DoesWorldStateMatchEntry(const TMap<FGameplayTag, bool>& WorldState, const FGameplayTag& Tag, bool ExpectedValue);
 	static FString MakeStateKey(const TMap<FGameplayTag, bool>& State);
