@@ -59,4 +59,20 @@ public:
 	/** Optional relative rotation offset when attaching the weapon to WeaponSocket. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Weapon")
 	FRotator WeaponAttachRotationOffset = FRotator::ZeroRotator;
+
+	/** Maximum (and initial) health of this bot archetype. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Health", meta = (ClampMin = "1.0"))
+	float MaxHealth = 100.0f;
+
+	/** Health ratio (0..1) below which the bot triggers low-health retreat and heavy hit reactions. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Health", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float LowHealthThreshold = 0.35f;
+
+	/** Single-hit damage threshold that triggers the heavy standing hit-reaction montage. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Health", meta = (ClampMin = "0.0"))
+	float BigHitDamageThreshold = 25.0f;
+
+	/** Minimum seconds between consecutive hit-reaction montages. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Health", meta = (ClampMin = "0.0"))
+	float HitReactCooldown = 0.45f;
 };
