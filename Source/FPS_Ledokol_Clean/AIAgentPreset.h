@@ -4,6 +4,8 @@
 
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
+#include "Engine/SkeletalMesh.h"
+#include "Animation/AnimInstance.h"
 #include "GOAPGoal.h"
 #include "GOAPAction.h"
 #include "AIAgentPreset.generated.h"
@@ -29,4 +31,32 @@ public:
 	/** Actions available to this AI archetype during A* planning. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "GOAP|Preset")
 	TArray<TObjectPtr<UGOAPAction>> ActionSet;
+
+	/** Skeletal mesh applied to the AI character (e.g. GasMask). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Appearance")
+	TObjectPtr<USkeletalMesh> BotMesh = nullptr;
+
+	/** Animation Blueprint class applied to BotMesh (e.g. ABP_GasMask). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Appearance")
+	TSubclassOf<UAnimInstance> BotAnimBlueprint = nullptr;
+
+	/** Skeletal mesh of the weapon carried by this bot in WeaponSocket. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Weapon")
+	TObjectPtr<USkeletalMesh> WeaponMesh = nullptr;
+
+	/** Weapon Data Asset (PDA_WeaponConfig) used for weapon materials, death drop pickup, and MagCapacity ammo refills. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Weapon")
+	TObjectPtr<UPrimaryDataAsset> WeaponConfig = nullptr;
+
+	/** Skeleton socket name on BotMesh where the carried weapon is attached. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Weapon")
+	FName WeaponSocketName = FName(TEXT("WeaponSocket"));
+
+	/** Optional relative location offset when attaching the weapon to WeaponSocket. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Weapon")
+	FVector WeaponAttachLocationOffset = FVector::ZeroVector;
+
+	/** Optional relative rotation offset when attaching the weapon to WeaponSocket. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Weapon")
+	FRotator WeaponAttachRotationOffset = FRotator::ZeroRotator;
 };
