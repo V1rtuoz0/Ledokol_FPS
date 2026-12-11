@@ -15,6 +15,7 @@
 #include "AnimGraphNode_BlendSpacePlayer.h"
 #include "AnimGraphNode_Root.h"
 #include "AnimGraphNode_SequencePlayer.h"
+#include "AnimGraphNode_Slot.h"
 #include "AnimGraphNode_StateMachine.h"
 #include "AnimGraphNode_StateResult.h"
 #include "AnimGraphNode_TransitionResult.h"
@@ -95,21 +96,120 @@ namespace GasMaskAnimBuilderInternal
 		return bSaved;
 	}
 
-	static void DeleteExistingAssetFile(const FString& PackagePath)
+	struct FAssetBackupRecord
 	{
-		const FString Filename = FPackageName::LongPackageNameToFilename(
+		FString TargetFilename;
+		FString BackupFilename;
+		bool bExistedBefore = false;
+	};
+
+	static FString PackagePathToFilename(const FString& PackagePath)
+	{
+		return FPackageName::LongPackageNameToFilename(
 			PackagePath,
 			FPackageName::GetAssetPackageExtension());
-		if (IFileManager::Get().FileExists(*Filename))
+	}
+
+	static UPackage* PrepareCleanPackage(const FString& PackagePath, const FString& AssetName)
+	{
+		UPackage* Pkg = CreatePackage(*PackagePath);
+		if (!Pkg)
 		{
-			IFileManager::Get().Delete(*Filename, false, true);
+			return nullptr;
+		}
+
+		// Move any existing in-memory object out of the target package into the transient package
+		// so we can build & validate the replacement in memory WITHOUT deleting any file on disk!
+		if (UObject* ExistingObj = StaticFindObjectFast(UObject::StaticClass(), Pkg, FName(*AssetName)))
+		{
+			const FName StaleName = MakeUniqueObjectName(GetTransientPackage(), ExistingObj->GetClass(), FName(*(AssetName + TEXT("_Stale"))));
+			ExistingObj->ClearFlags(RF_Public | RF_Standalone);
+			ExistingObj->SetFlags(RF_Transient);
+			ExistingObj->Rename(*StaleName.ToString(), GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional | REN_AllowPackageLinkerMismatch);
+		}
+		return Pkg;
+	}
+
+	static bool BackupTargetFiles(const TArray<FString>& PackagePaths, TArray<FAssetBackupRecord>& OutBackups)
+	{
+		OutBackups.Reset();
+		IFileManager& FM = IFileManager::Get();
+
+		for (const FString& PkgPath : PackagePaths)
+		{
+			FAssetBackupRecord Rec;
+			Rec.TargetFilename = PackagePathToFilename(PkgPath);
+			Rec.BackupFilename = Rec.TargetFilename + TEXT(".gasmask_bak");
+			Rec.bExistedBefore = FM.FileExists(*Rec.TargetFilename);
+
+			if (Rec.bExistedBefore)
+			{
+				const uint32 CopyRes = FM.Copy(*Rec.BackupFilename, *Rec.TargetFilename, /*Replace=*/true, /*EvenIfReadOnly=*/true);
+				if (CopyRes != COPY_OK)
+				{
+					UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Failed to create safety backup '%s' (err=%u). Aborting before any disk writes."),
+						*Rec.BackupFilename, CopyRes);
+					// Clean up any partial backups already created
+					for (const FAssetBackupRecord& Prev : OutBackups)
+					{
+						if (Prev.bExistedBefore && FM.FileExists(*Prev.BackupFilename))
+						{
+							FM.Delete(*Prev.BackupFilename, false, true);
+						}
+					}
+					OutBackups.Reset();
+					return false;
+				}
+			}
+
+			OutBackups.Add(MoveTemp(Rec));
+		}
+		return true;
+	}
+
+	static void RollbackTargetFiles(const TArray<FAssetBackupRecord>& Backups)
+	{
+		IFileManager& FM = IFileManager::Get();
+		for (const FAssetBackupRecord& Rec : Backups)
+		{
+			if (Rec.bExistedBefore)
+			{
+				if (FM.FileExists(*Rec.BackupFilename))
+				{
+					FM.Move(*Rec.TargetFilename, *Rec.BackupFilename, /*Replace=*/true, /*EvenIfReadOnly=*/true);
+					UE_LOG(LogGasMaskAnimBuilder, Warning, TEXT("Rolled back asset from backup: %s"), *Rec.TargetFilename);
+				}
+			}
+			else if (FM.FileExists(*Rec.TargetFilename))
+			{
+				FM.Delete(*Rec.TargetFilename, false, true);
+			}
 		}
 	}
 
-	static UAnimSequence* LoadInPlaceAnim(const FString& AnimName, TSet<FString>& OutUsedAnims)
+	static void CleanupBackups(const TArray<FAssetBackupRecord>& Backups)
+	{
+		IFileManager& FM = IFileManager::Get();
+		for (const FAssetBackupRecord& Rec : Backups)
+		{
+			if (Rec.bExistedBefore && FM.FileExists(*Rec.BackupFilename))
+			{
+				FM.Delete(*Rec.BackupFilename, false, true);
+			}
+		}
+	}
+
+	static UAnimSequence* LoadInPlaceAnim(const FString& AnimName, TMap<FString, UAnimSequence*>& AnimCache, TSet<FString>& OutUsedAnims)
 	{
 		checkf(!AnimName.Contains(TEXT("Jump"), ESearchCase::IgnoreCase),
 			TEXT("Jump animation '%s' must be excluded!"), *AnimName);
+
+		const FString LowerKey = AnimName.ToLower();
+		if (UAnimSequence** Cached = AnimCache.Find(LowerKey))
+		{
+			OutUsedAnims.Add(LowerKey);
+			return *Cached;
+		}
 
 		const FString ObjPath = FString::Printf(
 			TEXT("/Game/Root/AI/GasMask/Gas_Anim/In_Place_Anims/%s.%s"), *AnimName, *AnimName);
@@ -119,14 +219,41 @@ namespace GasMaskAnimBuilderInternal
 			UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Could not load animation: %s"), *ObjPath);
 			return nullptr;
 		}
-		OutUsedAnims.Add(AnimName.ToLower());
+		AnimCache.Add(LowerKey, Seq);
+		OutUsedAnims.Add(LowerKey);
 		return Seq;
+	}
+
+	static bool Preload8WayRow(const FString& Prefix, TMap<FString, UAnimSequence*>& AnimCache, TSet<FString>& OutUsedAnims)
+	{
+		static const TCHAR* Suffixes[] = {
+			TEXT("Backward"),
+			TEXT("Backward_Left"),
+			TEXT("Left"),
+			TEXT("Forward_Left"),
+			TEXT("Forward"),
+			TEXT("Forward_Right"),
+			TEXT("Right"),
+			TEXT("Backward_Right")
+		};
+
+		bool bAllOk = true;
+		for (const TCHAR* Suffix : Suffixes)
+		{
+			const FString AnimName = FString::Printf(TEXT("%s_%s"), *Prefix, Suffix);
+			if (!LoadInPlaceAnim(AnimName, AnimCache, OutUsedAnims))
+			{
+				bAllOk = false;
+			}
+		}
+		return bAllOk;
 	}
 
 	static void Add8WayRow(
 		UBlendSpace* BS,
 		float SpeedY,
 		const FString& Prefix,
+		TMap<FString, UAnimSequence*>& AnimCache,
 		TSet<FString>& OutUsedAnims)
 	{
 		struct FDirEntry
@@ -150,16 +277,16 @@ namespace GasMaskAnimBuilderInternal
 		for (const FDirEntry& Entry : Dirs)
 		{
 			const FString AnimName = FString::Printf(TEXT("%s_%s"), *Prefix, Entry.Suffix);
-			if (UAnimSequence* Seq = LoadInPlaceAnim(AnimName, OutUsedAnims))
+			if (UAnimSequence* Seq = LoadInPlaceAnim(AnimName, AnimCache, OutUsedAnims))
 			{
 				BS->AddSample(Seq, FVector(Entry.Angle, SpeedY, 0.0f));
 			}
 		}
 	}
 
-	static void AddIdleRow(UBlendSpace* BS, float SpeedY, const FString& IdleAnimName, TSet<FString>& OutUsedAnims)
+	static void AddIdleRow(UBlendSpace* BS, float SpeedY, const FString& IdleAnimName, TMap<FString, UAnimSequence*>& AnimCache, TSet<FString>& OutUsedAnims)
 	{
-		UAnimSequence* IdleSeq = LoadInPlaceAnim(IdleAnimName, OutUsedAnims);
+		UAnimSequence* IdleSeq = LoadInPlaceAnim(IdleAnimName, AnimCache, OutUsedAnims);
 		if (!IdleSeq)
 		{
 			return;
@@ -180,9 +307,12 @@ namespace GasMaskAnimBuilderInternal
 		float MaxSpeed,
 		int32 SpeedGridNum)
 	{
-		DeleteExistingAssetFile(PackagePath);
-		UPackage* Pkg = CreatePackage(*PackagePath);
-		Pkg->FullyLoad();
+		UPackage* Pkg = PrepareCleanPackage(PackagePath, AssetName);
+		if (!Pkg)
+		{
+			UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Failed to prepare package: %s"), *PackagePath);
+			return nullptr;
+		}
 
 		UBlendSpaceFactoryNew* Factory = NewObject<UBlendSpaceFactoryNew>();
 		Factory->TargetSkeleton = Skeleton;
@@ -514,95 +644,78 @@ int32 UGasMaskAnimBuilderCommandlet::Main(const FString& Params)
 #if WITH_EDITOR
 	using namespace GasMaskAnimBuilderInternal;
 
-	UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("=== Starting GasMask BlendSpace & AnimBlueprint Generation ==="));
+	UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("=== Starting Safe GasMask BlendSpace & AnimBlueprint Generation ==="));
 
+	const FString BSStandingPath = TEXT("/Game/Root/AI/GasMask/Gas_Anim/BS_GasMask_Locomotion");
+	const FString BSCrouchPath = TEXT("/Game/Root/AI/GasMask/Gas_Anim/BS_GasMask_CrouchLocomotion");
+	const FString ABPPackagePath = TEXT("/Game/Root/AI/GasMask/ABP_GasMask");
+	const TArray<FString> TargetPackagePaths = { BSStandingPath, BSCrouchPath, ABPPackagePath };
+
+	const bool bDryRun = FParse::Param(*Params, TEXT("DryRun"));
+	const bool bOverwriteExisting = FParse::Param(*Params, TEXT("OverwriteExisting")) || FParse::Param(*Params, TEXT("Force"));
+
+	// =========================================================================
+	// 0. Non-Destructive Guard: refuse to overwrite existing assets unless explicit flag is passed
+	// =========================================================================
+	if (!bDryRun && !bOverwriteExisting)
+	{
+		TArray<FString> ExistingTargets;
+		for (const FString& PkgPath : TargetPackagePaths)
+		{
+			const FString Filename = PackagePathToFilename(PkgPath);
+			if (IFileManager::Get().FileExists(*Filename))
+			{
+				ExistingTargets.Add(PkgPath);
+			}
+		}
+
+		if (ExistingTargets.Num() > 0)
+		{
+			UE_LOG(LogGasMaskAnimBuilder, Warning,
+				TEXT("Aborting safely to protect existing assets (%s). Pass -OverwriteExisting (or -DryRun to validate in memory without writing)."),
+				*FString::Join(ExistingTargets, TEXT(", ")));
+			return 0;
+		}
+	}
+
+	// =========================================================================
+	// 1. Pre-Load & Validate Skeleton, Mesh, and ALL Source Animations BEFORE creating any package
+	// =========================================================================
 	USkeleton* Skeleton = LoadObject<USkeleton>(nullptr, TEXT("/Game/Root/AI/GasMask/GasMask_Skeleton.GasMask_Skeleton"));
 	USkeletalMesh* Mesh = LoadObject<USkeletalMesh>(nullptr, TEXT("/Game/Root/AI/GasMask/GasMask.GasMask"));
 	if (!Skeleton || !Mesh)
 	{
-		UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Missing GasMask Skeleton or SkeletalMesh!"));
+		UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Missing GasMask Skeleton or SkeletalMesh! No files were modified."));
 		return 1;
 	}
 
+	TMap<FString, UAnimSequence*> AnimCache;
 	TSet<FString> UsedAnims;
 
-	// =========================================================================
-	// 1. Build Standing 2D BlendSpace: BS_GasMask_Locomotion
-	//    X = Direction [-180..180] (8-way wrapped), Y = Speed [0..600]
-	//    Rows: 0=Idle, 200=Walk (8-dir), 400=Run (8-dir), 600=Sprint (8-dir)
-	// =========================================================================
-	UBlendSpace* BSStanding = Create2DBlendSpace(
-		TEXT("/Game/Root/AI/GasMask/Gas_Anim/BS_GasMask_Locomotion"),
-		TEXT("BS_GasMask_Locomotion"),
-		Skeleton,
-		Mesh,
-		600.0f,
-		6);
-	if (!BSStanding)
-	{
-		return 1;
-	}
+	bool bAllAnimsLoaded = true;
+	bAllAnimsLoaded &= Preload8WayRow(TEXT("Walk"), AnimCache, UsedAnims);
+	bAllAnimsLoaded &= Preload8WayRow(TEXT("Run"), AnimCache, UsedAnims);
+	bAllAnimsLoaded &= Preload8WayRow(TEXT("Sprint"), AnimCache, UsedAnims);
+	bAllAnimsLoaded &= Preload8WayRow(TEXT("Walk_Crouching"), AnimCache, UsedAnims);
 
-	AddIdleRow(BSStanding, 0.0f, TEXT("idle"), UsedAnims);
-	Add8WayRow(BSStanding, 200.0f, TEXT("Walk"), UsedAnims);
-	Add8WayRow(BSStanding, 400.0f, TEXT("Run"), UsedAnims);
-	Add8WayRow(BSStanding, 600.0f, TEXT("Sprint"), UsedAnims);
-	BSStanding->ValidateSampleData();
-	BSStanding->ResampleData();
+	UAnimSequence* SeqIdle = LoadInPlaceAnim(TEXT("idle"), AnimCache, UsedAnims);
+	UAnimSequence* SeqIdleAiming = LoadInPlaceAnim(TEXT("idle_aiming"), AnimCache, UsedAnims);
+	UAnimSequence* SeqTurnLeft = LoadInPlaceAnim(TEXT("turn_90_left"), AnimCache, UsedAnims);
+	UAnimSequence* SeqTurnRight = LoadInPlaceAnim(TEXT("turn_90_right"), AnimCache, UsedAnims);
+	UAnimSequence* SeqCrouchIdle = LoadInPlaceAnim(TEXT("idle_crouching"), AnimCache, UsedAnims);
+	UAnimSequence* SeqCrouchIdleAiming = LoadInPlaceAnim(TEXT("idle_crouching_aiming"), AnimCache, UsedAnims);
+	UAnimSequence* SeqCrouchTurnLeft = LoadInPlaceAnim(TEXT("crouching_turn_90_left"), AnimCache, UsedAnims);
+	UAnimSequence* SeqCrouchTurnRight = LoadInPlaceAnim(TEXT("crouching_turn_90_right"), AnimCache, UsedAnims);
 
-	if (!SavePackageToDisk(BSStanding->GetOutermost(), BSStanding))
-	{
-		return 1;
-	}
-
-	// =========================================================================
-	// 2. Build Crouching 2D BlendSpace: BS_GasMask_CrouchLocomotion
-	//    X = Direction [-180..180] (8-way wrapped), Y = Speed [0..250]
-	//    Rows: 0=idle_crouching, 250=Walk_Crouching (8-dir)
-	// =========================================================================
-	UBlendSpace* BSCrouch = Create2DBlendSpace(
-		TEXT("/Game/Root/AI/GasMask/Gas_Anim/BS_GasMask_CrouchLocomotion"),
-		TEXT("BS_GasMask_CrouchLocomotion"),
-		Skeleton,
-		Mesh,
-		250.0f,
-		2);
-	if (!BSCrouch)
-	{
-		return 1;
-	}
-
-	AddIdleRow(BSCrouch, 0.0f, TEXT("idle_crouching"), UsedAnims);
-	Add8WayRow(BSCrouch, 250.0f, TEXT("Walk_Crouching"), UsedAnims);
-	BSCrouch->ValidateSampleData();
-	BSCrouch->ResampleData();
-
-	if (!SavePackageToDisk(BSCrouch->GetOutermost(), BSCrouch))
-	{
-		return 1;
-	}
-
-	// =========================================================================
-	// 3. Load Dedicated State Animations (Idles, Aiming, 90-deg Turns)
-	// =========================================================================
-	UAnimSequence* SeqIdle = LoadInPlaceAnim(TEXT("idle"), UsedAnims);
-	UAnimSequence* SeqIdleAiming = LoadInPlaceAnim(TEXT("idle_aiming"), UsedAnims);
-	UAnimSequence* SeqTurnLeft = LoadInPlaceAnim(TEXT("turn_90_left"), UsedAnims);
-	UAnimSequence* SeqTurnRight = LoadInPlaceAnim(TEXT("turn_90_right"), UsedAnims);
-	UAnimSequence* SeqCrouchIdle = LoadInPlaceAnim(TEXT("idle_crouching"), UsedAnims);
-	UAnimSequence* SeqCrouchIdleAiming = LoadInPlaceAnim(TEXT("idle_crouching_aiming"), UsedAnims);
-	UAnimSequence* SeqCrouchTurnLeft = LoadInPlaceAnim(TEXT("crouching_turn_90_left"), UsedAnims);
-	UAnimSequence* SeqCrouchTurnRight = LoadInPlaceAnim(TEXT("crouching_turn_90_right"), UsedAnims);
-
-	if (!SeqIdle || !SeqIdleAiming || !SeqTurnLeft || !SeqTurnRight ||
+	if (!bAllAnimsLoaded || !SeqIdle || !SeqIdleAiming || !SeqTurnLeft || !SeqTurnRight ||
 		!SeqCrouchIdle || !SeqCrouchIdleAiming || !SeqCrouchTurnLeft || !SeqCrouchTurnRight)
 	{
-		UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Failed loading one or more In_Place_Anims state animations."));
+		UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Failed loading one or more In_Place_Anims animations. Aborting before any asset creation/modification."));
 		return 1;
 	}
 
 	// =========================================================================
-	// 4. Audit In_Place_Anims coverage: 100% of non-Jump animations, 0 Jump animations
+	// 2. Audit In_Place_Anims coverage BEFORE creating/saving any package
 	// =========================================================================
 	FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
 	AssetRegistryModule.Get().ScanPathsSynchronous({ TEXT("/Game/Root/AI/GasMask/Gas_Anim/In_Place_Anims") }, true);
@@ -627,24 +740,74 @@ int32 UGasMaskAnimBuilderCommandlet::Main(const FString& Params)
 		}
 	}
 
-	UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("Pro_Pack Audit: Used=%d, TotalNonJump=%d, ExcludedJump=%d"),
+	UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("In_Place_Anims Audit: Used=%d, TotalNonJump=%d, ExcludedJump=%d"),
 		UsedAnims.Num(), TotalNonJump, ExcludedJump);
 	if (UnusedNonJump.Num() > 0)
 	{
 		for (const FString& Missing : UnusedNonJump)
 		{
-			UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Unused non-Jump Pro_Pack animation: %s"), *Missing);
+			UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Unused non-Jump In_Place_Anims animation: %s"), *Missing);
 		}
+		UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Animation audit failed. No files were modified."));
 		return 1;
 	}
 
 	// =========================================================================
-	// 5. Create Animation Blueprint: /Game/Root/AI/GasMask/ABP_GasMask
+	// 3. Build Standing 2D BlendSpace in memory: BS_GasMask_Locomotion
+	//    X = Direction [-180..180] (8-way wrapped), Y = Speed [0..600]
+	//    Rows: 0=Idle, 200=Walk (8-dir), 400=Run (8-dir), 600=Sprint (8-dir)
 	// =========================================================================
-	const FString ABPPackagePath = TEXT("/Game/Root/AI/GasMask/ABP_GasMask");
-	DeleteExistingAssetFile(ABPPackagePath);
-	UPackage* ABPPkg = CreatePackage(*ABPPackagePath);
-	ABPPkg->FullyLoad();
+	UBlendSpace* BSStanding = Create2DBlendSpace(
+		BSStandingPath,
+		TEXT("BS_GasMask_Locomotion"),
+		Skeleton,
+		Mesh,
+		600.0f,
+		6);
+	if (!BSStanding)
+	{
+		return 1;
+	}
+
+	AddIdleRow(BSStanding, 0.0f, TEXT("idle"), AnimCache, UsedAnims);
+	Add8WayRow(BSStanding, 200.0f, TEXT("Walk"), AnimCache, UsedAnims);
+	Add8WayRow(BSStanding, 400.0f, TEXT("Run"), AnimCache, UsedAnims);
+	Add8WayRow(BSStanding, 600.0f, TEXT("Sprint"), AnimCache, UsedAnims);
+	BSStanding->ValidateSampleData();
+	BSStanding->ResampleData();
+
+	// =========================================================================
+	// 4. Build Crouching 2D BlendSpace in memory: BS_GasMask_CrouchLocomotion
+	//    X = Direction [-180..180] (8-way wrapped), Y = Speed [0..250]
+	//    Rows: 0=idle_crouching, 250=Walk_Crouching (8-dir)
+	// =========================================================================
+	UBlendSpace* BSCrouch = Create2DBlendSpace(
+		BSCrouchPath,
+		TEXT("BS_GasMask_CrouchLocomotion"),
+		Skeleton,
+		Mesh,
+		250.0f,
+		2);
+	if (!BSCrouch)
+	{
+		return 1;
+	}
+
+	AddIdleRow(BSCrouch, 0.0f, TEXT("idle_crouching"), AnimCache, UsedAnims);
+	Add8WayRow(BSCrouch, 250.0f, TEXT("Walk_Crouching"), AnimCache, UsedAnims);
+	BSCrouch->ValidateSampleData();
+	BSCrouch->ResampleData();
+
+	// =========================================================================
+	// 5. Build Animation Blueprint in memory: /Game/Root/AI/GasMask/ABP_GasMask
+	//    (ZERO disk files deleted or overwritten until compile succeeds!)
+	// =========================================================================
+	UPackage* ABPPkg = PrepareCleanPackage(ABPPackagePath, TEXT("ABP_GasMask"));
+	if (!ABPPkg)
+	{
+		UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("Failed to prepare ABP_GasMask package!"));
+		return 1;
+	}
 
 	UAnimBlueprintFactory* ABPFactory = NewObject<UAnimBlueprintFactory>();
 	ABPFactory->BlueprintType = BPTYPE_Normal;
@@ -698,28 +861,47 @@ int32 UGasMaskAnimBuilderCommandlet::Main(const FString& Params)
 		return 1;
 	}
 
-	// Add Locomotion State Machine node in AnimGraph
+	// Position Root cleanly and wire: Locomotion -> Slot 'DefaultSlot' (Reload/HitReact montages) -> Output Pose
+	RootNode->NodePosX = 200;
+	RootNode->NodePosY = 0;
+
 	FGraphNodeCreator<UAnimGraphNode_StateMachine> SMCreator(*AnimGraph);
 	UAnimGraphNode_StateMachine* SMNode = SMCreator.CreateNode();
-	SMNode->NodePosX = RootNode->NodePosX - 320;
-	SMNode->NodePosY = RootNode->NodePosY;
+	SMNode->NodePosX = -480;
+	SMNode->NodePosY = 0;
 	SMCreator.Finalize();
 	SMNode->OnRenameNode(TEXT("Locomotion"));
 
+	FGraphNodeCreator<UAnimGraphNode_Slot> SlotCreator(*AnimGraph);
+	UAnimGraphNode_Slot* SlotNode = SlotCreator.CreateNode();
+	SlotNode->Node.SlotName = FName(TEXT("DefaultSlot"));
+	SlotNode->Node.bAlwaysUpdateSourcePose = false;
+	SlotNode->NodePosX = -140;
+	SlotNode->NodePosY = 0;
+	SlotCreator.Finalize();
+
 	UEdGraphPin* SMPoseOut = SMNode->FindPin(TEXT("Pose"), EGPD_Output);
+	UEdGraphPin* SlotSourceIn = SlotNode->FindPin(TEXT("Source"), EGPD_Input);
+	UEdGraphPin* SlotPoseOut = SlotNode->FindPin(TEXT("Pose"), EGPD_Output);
 	UEdGraphPin* RootPoseIn = RootNode->FindPin(TEXT("Result"), EGPD_Input);
-	if (SMPoseOut && RootPoseIn)
+
+	const bool bLinkedSMToSlot = (SMPoseOut && SlotSourceIn) && AnimGraph->GetSchema()->TryCreateConnection(SMPoseOut, SlotSourceIn);
+	const bool bLinkedSlotToRoot = (SlotPoseOut && RootPoseIn) && AnimGraph->GetSchema()->TryCreateConnection(SlotPoseOut, RootPoseIn);
+	if (!bLinkedSMToSlot || !bLinkedSlotToRoot)
 	{
-		AnimGraph->GetSchema()->TryCreateConnection(SMPoseOut, RootPoseIn);
+		UE_LOG(LogGasMaskAnimBuilder, Error,
+			TEXT("Failed to wire AnimGraph chain Locomotion -> DefaultSlot -> Root (SM->Slot=%d, Slot->Root=%d). Aborting before any disk writes."),
+			bLinkedSMToSlot ? 1 : 0, bLinkedSlotToRoot ? 1 : 0);
+		return 1;
 	}
 
 	AddCommentBox(
 		AnimGraph,
-		TEXT("GasMask AnimGraph: Drives full Standing & Crouching Locomotion, Aiming, and 90-degree Turn-in-Place from UGasMaskAnimInstance."),
+		TEXT("GasMask AnimGraph: Locomotion StateMachine (Standing/Crouching/Aim/Turn) -> DefaultSlot (Reload & Hit_React Montages) -> Output Pose."),
 		SMNode->NodePosX - 60,
-		SMNode->NodePosY - 90,
-		720,
-		260,
+		SMNode->NodePosY - 100,
+		1040,
+		280,
 		FLinearColor(0.15f, 0.45f, 0.75f, 1.0f));
 
 	// Document EventGraph
@@ -873,7 +1055,7 @@ int32 UGasMaskAnimBuilderCommandlet::Main(const FString& Params)
 	AddTransitionWithTerms(SMGraph, StCrouchTurnRight, StCrouchIdleAiming, { Aiming }, 0.15f, 2, CrouchTurnRightPlayer, 0.15f);
 
 	// =========================================================================
-	// 7. Compile and Save ABP_GasMask
+	// 7. Compile ABP_GasMask in memory BEFORE touching ANY file on disk
 	// =========================================================================
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(AnimBP);
 
@@ -890,16 +1072,40 @@ int32 UGasMaskAnimBuilderCommandlet::Main(const FString& Params)
 
 	if (CompileResults.NumErrors > 0 || AnimBP->Status == BS_Error)
 	{
-		UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("ABP_GasMask failed to compile cleanly!"));
+		UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("ABP_GasMask failed to compile cleanly! Aborting before any disk writes (existing assets untouched)."));
 		return 1;
 	}
 
-	if (!SavePackageToDisk(ABPPkg, AnimBP))
+	if (bDryRun)
+	{
+		UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("=== DRY RUN SUCCESS: Validated & compiled BS_GasMask_Locomotion, BS_GasMask_CrouchLocomotion, and ABP_GasMask (with DefaultSlot) in memory; 0 disk files modified. ==="));
+		return 0;
+	}
+
+	// =========================================================================
+	// 8. Transactional Backup -> Save All 3 Packages -> Rollback on Failure
+	// =========================================================================
+	TArray<FAssetBackupRecord> Backups;
+	if (!BackupTargetFiles(TargetPackagePaths, Backups))
 	{
 		return 1;
 	}
 
-	UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("=== SUCCESS: Built BS_GasMask_Locomotion, BS_GasMask_CrouchLocomotion, and ABP_GasMask (%d non-Jump anims used, %d Jump anims excluded) ==="),
+	const bool bSavedAll =
+		SavePackageToDisk(BSStanding->GetOutermost(), BSStanding) &&
+		SavePackageToDisk(BSCrouch->GetOutermost(), BSCrouch) &&
+		SavePackageToDisk(ABPPkg, AnimBP);
+
+	if (!bSavedAll)
+	{
+		UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("One or more packages failed to save; rolling back all targets from backups!"));
+		RollbackTargetFiles(Backups);
+		return 1;
+	}
+
+	CleanupBackups(Backups);
+
+	UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("=== SUCCESS: Built BS_GasMask_Locomotion, BS_GasMask_CrouchLocomotion, and ABP_GasMask with DefaultSlot (%d non-Jump anims used, %d Jump anims excluded) ==="),
 		UsedAnims.Num(), ExcludedJump);
 	return 0;
 #else

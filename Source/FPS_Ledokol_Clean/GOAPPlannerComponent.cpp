@@ -13,11 +13,16 @@
 #include "Kismet/GameplayStatics.h"
 #include "DrawDebugHelpers.h"
 
+DEFINE_LOG_CATEGORY_STATIC(LogGOAPPlanner, Log, All);
+
 namespace
 {
 	struct FGOAPSearchNode
 	{
-		TMap<FGameplayTag, bool> UnsatisfiedConditions;
+		// Full set of world-state facts that must hold immediately BEFORE executing
+		// the action suffix rooted at this node (never drop already-satisfied facts,
+		// otherwise earlier actions could clobber preconditions or goal conditions!).
+		TMap<FGameplayTag, bool> RequiredConditions;
 		float GCost = 0.0f;
 		float HCost = 0.0f;
 		int32 ParentIndex = INDEX_NONE;
@@ -58,6 +63,59 @@ FString UGOAPPlannerComponent::MakeStateKey(const TMap<FGameplayTag, bool>& Stat
 		KeyString += FString::Printf(TEXT("%s=%d;"), *Tag.ToString(), Val ? 1 : 0);
 	}
 	return KeyString;
+}
+
+FString UGOAPPlannerComponent::MakeFactKey(const FGameplayTag& Tag, bool Value)
+{
+	return FString::Printf(TEXT("%s=%d"), *Tag.ToString(), Value ? 1 : 0);
+}
+
+bool UGOAPPlannerComponent::ComputeAdmissibleHeuristic(
+	const TMap<FGameplayTag, bool>& RequiredConditions,
+	const TMap<FGameplayTag, bool>& CurrentWorldState,
+	const TMap<FString, float>& MinCostPerFact,
+	float MinActionCost,
+	int32 MaxEffectsPerAction,
+	float& OutHCost)
+{
+	int32 UnsatisfiedCount = 0;
+	float MaxSingleFactCost = 0.0f;
+
+	for (const TPair<FGameplayTag, bool>& ReqPair : RequiredConditions)
+	{
+		if (DoesWorldStateMatchEntry(CurrentWorldState, ReqPair.Key, ReqPair.Value))
+		{
+			continue;
+		}
+
+		++UnsatisfiedCount;
+		const float* FactMinCost = MinCostPerFact.Find(MakeFactKey(ReqPair.Key, ReqPair.Value));
+		if (!FactMinCost)
+		{
+			// No available action can ever produce this unsatisfied fact -> dead end.
+			OutHCost = FLT_MAX;
+			return false;
+		}
+
+		MaxSingleFactCost = FMath::Max(MaxSingleFactCost, *FactMinCost);
+	}
+
+	if (UnsatisfiedCount == 0)
+	{
+		OutHCost = 0.0f;
+		return true;
+	}
+
+	// Admissible lower bound 1: any valid plan must include at least one action
+	// producing the most expensive unsatisfied fact (cost >= MaxSingleFactCost).
+	// Admissible lower bound 2: each action can satisfy at most MaxEffectsPerAction
+	// unsatisfied facts, so at least ceil(UnsatisfiedCount / MaxEffectsPerAction)
+	// actions of cost >= MinActionCost are required.
+	// The maximum of two admissible lower bounds is strictly admissible (h <= h*).
+	const int32 MinActionSteps = FMath::DivideAndRoundUp(UnsatisfiedCount, FMath::Max(1, MaxEffectsPerAction));
+	const float MinStepsCost = static_cast<float>(MinActionSteps) * MinActionCost;
+	OutHCost = FMath::Max(MaxSingleFactCost, MinStepsCost);
+	return true;
 }
 
 bool UGOAPPlannerComponent::PassesProceduralCheck(
@@ -130,12 +188,12 @@ void UGOAPPlannerComponent::ApplyActionEffects(
 	}
 }
 
-UGOAPGoal* UGOAPPlannerComponent::EvaluateGoals(
+void UGOAPPlannerComponent::GetRankedEligibleGoals(
 	const TMap<FGameplayTag, bool>& CurrentWorldState,
-	const TArray<UGOAPGoal*>& GoalSet) const
+	const TArray<UGOAPGoal*>& GoalSet,
+	TArray<UGOAPGoal*>& OutRankedGoals) const
 {
-	UGOAPGoal* BestGoal = nullptr;
-	int32 BestPriority = MIN_int32;
+	OutRankedGoals.Reset();
 
 	for (UGOAPGoal* Goal : GoalSet)
 	{
@@ -156,14 +214,135 @@ UGOAPGoal* UGOAPPlannerComponent::EvaluateGoals(
 			continue;
 		}
 
-		if (Goal->Priority > BestPriority)
+		OutRankedGoals.Add(Goal);
+	}
+
+	OutRankedGoals.StableSort([](const UGOAPGoal& A, const UGOAPGoal& B)
+	{
+		return A.Priority > B.Priority;
+	});
+}
+
+UGOAPGoal* UGOAPPlannerComponent::EvaluateGoals(
+	const TMap<FGameplayTag, bool>& CurrentWorldState,
+	const TArray<UGOAPGoal*>& GoalSet) const
+{
+	TArray<UGOAPGoal*> RankedGoals;
+	GetRankedEligibleGoals(CurrentWorldState, GoalSet, RankedGoals);
+	return RankedGoals.Num() > 0 ? RankedGoals[0] : nullptr;
+}
+
+bool UGOAPPlannerComponent::ValidatePlan(
+	const TMap<FGameplayTag, bool>& CurrentWorldState,
+	const TMap<FGameplayTag, bool>& GoalState,
+	const TArray<UGOAPAction*>& Plan,
+	FString& OutFailureReason) const
+{
+	OutFailureReason.Reset();
+
+	if (GoalState.Num() == 0)
+	{
+		OutFailureReason = TEXT("GoalState is empty.");
+		return false;
+	}
+
+	if (Plan.Num() == 0)
+	{
+		OutFailureReason = TEXT("Plan is empty.");
+		return false;
+	}
+
+	TMap<FGameplayTag, bool> SimulatedState = CurrentWorldState;
+
+	for (int32 StepIdx = 0; StepIdx < Plan.Num(); ++StepIdx)
+	{
+		const UGOAPAction* Action = Plan[StepIdx];
+		if (!IsValid(Action))
 		{
-			BestPriority = Goal->Priority;
-			BestGoal = Goal;
+			OutFailureReason = FString::Printf(TEXT("Step %d contains a null/invalid action."), StepIdx);
+			return false;
+		}
+
+		const FString ActionLabel = Action->ActionName.IsNone() ? Action->GetName() : Action->ActionName.ToString();
+
+		for (const TPair<FGameplayTag, bool>& Precond : Action->Preconditions)
+		{
+			if (!DoesWorldStateMatchEntry(SimulatedState, Precond.Key, Precond.Value))
+			{
+				OutFailureReason = FString::Printf(
+					TEXT("Step %d (%s) precondition unmet: %s expected %s."),
+					StepIdx,
+					*ActionLabel,
+					*Precond.Key.ToString(),
+					Precond.Value ? TEXT("true") : TEXT("false"));
+				return false;
+			}
+		}
+
+		if (!PassesProceduralCheck(Action, SimulatedState))
+		{
+			OutFailureReason = FString::Printf(
+				TEXT("Step %d (%s) failed procedural precondition check."),
+				StepIdx,
+				*ActionLabel);
+			return false;
+		}
+
+		for (const TPair<FGameplayTag, bool>& Effect : Action->Effects)
+		{
+			SimulatedState.Add(Effect.Key, Effect.Value);
 		}
 	}
 
-	return BestGoal;
+	for (const TPair<FGameplayTag, bool>& GoalPair : GoalState)
+	{
+		if (!DoesWorldStateMatchEntry(SimulatedState, GoalPair.Key, GoalPair.Value))
+		{
+			OutFailureReason = FString::Printf(
+				TEXT("Goal condition unmet after executing plan: %s expected %s."),
+				*GoalPair.Key.ToString(),
+				GoalPair.Value ? TEXT("true") : TEXT("false"));
+			return false;
+		}
+	}
+
+	return true;
+}
+
+bool UGOAPPlannerComponent::SelectBestAchievableGoalAndPlan(
+	const TMap<FGameplayTag, bool>& CurrentWorldState,
+	const TArray<UGOAPGoal*>& GoalSet,
+	const TArray<UGOAPAction*>& AvailableActions,
+	UGOAPGoal*& OutSelectedGoal,
+	TArray<UGOAPAction*>& OutPlan)
+{
+	OutSelectedGoal = nullptr;
+	OutPlan.Empty();
+
+	TArray<UGOAPGoal*> RankedGoals;
+	GetRankedEligibleGoals(CurrentWorldState, GoalSet, RankedGoals);
+
+	for (int32 GoalIdx = 0; GoalIdx < RankedGoals.Num(); ++GoalIdx)
+	{
+		UGOAPGoal* CandidateGoal = RankedGoals[GoalIdx];
+		TArray<UGOAPAction*> CandidatePlan;
+		if (BuildPlan(CurrentWorldState, CandidateGoal->GoalState, AvailableActions, CandidatePlan))
+		{
+			if (GoalIdx > 0)
+			{
+				const FString FallbackName = CandidateGoal->GoalName.IsNone()
+					? CandidateGoal->GetName()
+					: CandidateGoal->GoalName.ToString();
+				UE_LOG(LogGOAPPlanner, Verbose, TEXT("Fallback goal selected: %s (Priority=%d) -> %s"),
+					*FallbackName, CandidateGoal->Priority, *FormatPlanDebugString(CandidatePlan));
+			}
+			OutSelectedGoal = CandidateGoal;
+			OutPlan = MoveTemp(CandidatePlan);
+			return true;
+		}
+	}
+
+	return false;
 }
 
 FString UGOAPPlannerComponent::FormatPlanDebugString(const TArray<UGOAPAction*>& Plan)
@@ -721,34 +900,70 @@ bool UGOAPPlannerComponent::BuildPlan(
 		return false;
 	}
 
-	// Build initial unsatisfied conditions from GoalState relative to CurrentWorldState.
-	TMap<FGameplayTag, bool> InitialUnsatisfied;
-	for (const TPair<FGameplayTag, bool>& GoalPair : GoalState)
-	{
-		if (!DoesWorldStateMatchEntry(CurrentWorldState, GoalPair.Key, GoalPair.Value))
-		{
-			InitialUnsatisfied.Add(GoalPair.Key, GoalPair.Value);
-		}
-	}
-
-	// Goal is already satisfied in CurrentWorldState.
-	if (InitialUnsatisfied.Num() == 0)
+	// Goal is already satisfied in CurrentWorldState; no action plan needed.
+	if (IsWorldStateSatisfied(CurrentWorldState, GoalState))
 	{
 		return false;
 	}
 
-	// Pre-filter valid actions and evaluate procedural checks once per planning call.
+	// Pre-filter valid actions, evaluate procedural checks, and build admissible heuristic tables.
 	TArray<UGOAPAction*> ValidActions;
 	ValidActions.Reserve(AvailableActions.Num());
+
+	TMap<FString, float> MinCostPerFact;
+	float MinActionCost = FLT_MAX;
+	int32 MaxEffectsPerAction = 1;
+
 	for (UGOAPAction* Action : AvailableActions)
 	{
-		if (IsValid(Action) && Action->Effects.Num() > 0 && PassesProceduralCheck(Action, CurrentWorldState))
+		if (!IsValid(Action) || Action->Effects.Num() == 0)
 		{
-			ValidActions.Add(Action);
+			continue;
 		}
+
+		// Actions with procedural checks are still allowed if they can become valid later in the plan,
+		// EXCEPT if their procedural check is purely world-independent/static on current state.
+		// Keep evaluating procedural check up front AND re-verify on simulated state in ValidatePlan().
+		if (!PassesProceduralCheck(Action, CurrentWorldState))
+		{
+			continue;
+		}
+
+		const float StepCost = FMath::Max(0.01f, Action->BaseCost);
+		MinActionCost = FMath::Min(MinActionCost, StepCost);
+		MaxEffectsPerAction = FMath::Max(MaxEffectsPerAction, Action->Effects.Num());
+
+		for (const TPair<FGameplayTag, bool>& Effect : Action->Effects)
+		{
+			const FString FactKey = MakeFactKey(Effect.Key, Effect.Value);
+			if (float* ExistingMin = MinCostPerFact.Find(FactKey))
+			{
+				*ExistingMin = FMath::Min(*ExistingMin, StepCost);
+			}
+			else
+			{
+				MinCostPerFact.Add(FactKey, StepCost);
+			}
+		}
+
+		ValidActions.Add(Action);
 	}
 
 	if (ValidActions.Num() == 0)
+	{
+		return false;
+	}
+
+	// Start backward regression with ALL GoalState entries (including entries already satisfied
+	// in CurrentWorldState) so no earlier action can silently clobber an already-met goal condition!
+	float StartHCost = 0.0f;
+	if (!ComputeAdmissibleHeuristic(
+		GoalState,
+		CurrentWorldState,
+		MinCostPerFact,
+		MinActionCost,
+		MaxEffectsPerAction,
+		StartHCost))
 	{
 		return false;
 	}
@@ -758,9 +973,9 @@ bool UGOAPPlannerComponent::BuildPlan(
 	Nodes.Reserve(64);
 
 	FGOAPSearchNode StartNode;
-	StartNode.UnsatisfiedConditions = MoveTemp(InitialUnsatisfied);
+	StartNode.RequiredConditions = GoalState;
 	StartNode.GCost = 0.0f;
-	StartNode.HCost = static_cast<float>(StartNode.UnsatisfiedConditions.Num());
+	StartNode.HCost = StartHCost;
 	StartNode.ParentIndex = INDEX_NONE;
 	StartNode.Action = nullptr;
 	Nodes.Add(MoveTemp(StartNode));
@@ -769,7 +984,7 @@ bool UGOAPPlannerComponent::BuildPlan(
 	OpenList.Add(0);
 
 	TMap<FString, float> BestCostPerState;
-	BestCostPerState.Add(MakeStateKey(Nodes[0].UnsatisfiedConditions), 0.0f);
+	BestCostPerState.Add(MakeStateKey(Nodes[0].RequiredConditions), 0.0f);
 
 	int32 Iterations = 0;
 
@@ -777,14 +992,18 @@ bool UGOAPPlannerComponent::BuildPlan(
 	{
 		++Iterations;
 
-		// Pick node in OpenList with lowest F = G + H (tie-break by lower H).
+		// Pick node in OpenList with lowest F = G + H (tie-break by lower H, then lower G).
 		int32 BestOpenIdx = 0;
 		for (int32 i = 1; i < OpenList.Num(); ++i)
 		{
 			const FGOAPSearchNode& Cand = Nodes[OpenList[i]];
 			const FGOAPSearchNode& Best = Nodes[OpenList[BestOpenIdx]];
-			if (Cand.GetFCost() < Best.GetFCost() ||
-				(FMath::IsNearlyEqual(Cand.GetFCost(), Best.GetFCost()) && Cand.HCost < Best.HCost))
+			const float CandF = Cand.GetFCost();
+			const float BestF = Best.GetFCost();
+			if (CandF < BestF - KINDA_SMALL_NUMBER ||
+				(FMath::IsNearlyEqual(CandF, BestF, KINDA_SMALL_NUMBER) &&
+					(Cand.HCost < Best.HCost - KINDA_SMALL_NUMBER ||
+						(FMath::IsNearlyEqual(Cand.HCost, Best.HCost, KINDA_SMALL_NUMBER) && Cand.GCost < Best.GCost))))
 			{
 				BestOpenIdx = i;
 			}
@@ -793,36 +1012,63 @@ bool UGOAPPlannerComponent::BuildPlan(
 		const int32 CurrentNodeIdx = OpenList[BestOpenIdx];
 		OpenList.RemoveAtSwap(BestOpenIdx);
 
-		// Goal reached: all required conditions are satisfied by CurrentWorldState.
-		if (Nodes[CurrentNodeIdx].UnsatisfiedConditions.Num() == 0)
+		const FString CurrentStateKey = MakeStateKey(Nodes[CurrentNodeIdx].RequiredConditions);
+		const float CurrentG = Nodes[CurrentNodeIdx].GCost;
+
+		// Skip stale OpenList entries superseded by a strictly cheaper path to the same regression state.
+		if (const float* KnownBestG = BestCostPerState.Find(CurrentStateKey))
 		{
+			if (CurrentG > *KnownBestG + KINDA_SMALL_NUMBER)
+			{
+				continue;
+			}
+		}
+
+		// Goal reached when EVERY required condition (both originally unmet and preserved) holds in CurrentWorldState.
+		if (IsWorldStateSatisfied(CurrentWorldState, Nodes[CurrentNodeIdx].RequiredConditions))
+		{
+			TArray<UGOAPAction*> CandidatePlan;
 			int32 TraceIdx = CurrentNodeIdx;
 			while (TraceIdx != INDEX_NONE)
 			{
 				if (Nodes[TraceIdx].Action != nullptr)
 				{
 					// Walking backward-search chain from leaf (closest to CurrentWorldState)
-					// up to root (closest to GoalState) produces forward execution order!
-					OutPlan.Add(Nodes[TraceIdx].Action);
+					// up to root (closest to GoalState) produces forward execution order.
+					CandidatePlan.Add(Nodes[TraceIdx].Action);
 				}
 				TraceIdx = Nodes[TraceIdx].ParentIndex;
 			}
-			return OutPlan.Num() > 0;
+
+			if (CandidatePlan.Num() > 0)
+			{
+				FString FailureReason;
+				if (ValidatePlan(CurrentWorldState, GoalState, CandidatePlan, FailureReason))
+				{
+					OutPlan = MoveTemp(CandidatePlan);
+					return true;
+				}
+
+				UE_LOG(LogGOAPPlanner, Warning, TEXT("Discarded invalid candidate plan [%s]: %s"),
+					*FormatPlanDebugString(CandidatePlan), *FailureReason);
+			}
+			continue;
 		}
 
-		// Copy current unsatisfied conditions and GCost before Nodes potentially reallocates.
-		const TMap<FGameplayTag, bool> CurrentUnsatisfied = Nodes[CurrentNodeIdx].UnsatisfiedConditions;
-		const float CurrentG = Nodes[CurrentNodeIdx].GCost;
+		// Copy current required conditions before Nodes potentially reallocates.
+		const TMap<FGameplayTag, bool> CurrentRequired = Nodes[CurrentNodeIdx].RequiredConditions;
 
 		for (UGOAPAction* Action : ValidActions)
 		{
-			// 1. Relevance & conflict check against CurrentUnsatisfied.
+			// 1. Relevance & clobber-conflict check against ALL CurrentRequired conditions.
+			//    Checking against the full CurrentRequired set guarantees an earlier action
+			//    cannot silently destroy an already-satisfied precondition or goal condition!
 			bool bSatisfiesAny = false;
 			bool bHasConflict = false;
 
 			for (const TPair<FGameplayTag, bool>& Effect : Action->Effects)
 			{
-				if (const bool* RequiredVal = CurrentUnsatisfied.Find(Effect.Key))
+				if (const bool* RequiredVal = CurrentRequired.Find(Effect.Key))
 				{
 					if (*RequiredVal == Effect.Value)
 					{
@@ -841,17 +1087,20 @@ bool UGOAPPlannerComponent::BuildPlan(
 				continue;
 			}
 
-			// 2. Build next unsatisfied condition set.
-			TMap<FGameplayTag, bool> NextUnsatisfied = CurrentUnsatisfied;
+			// 2. Full STRIPS backward regression:
+			//    NextRequired = (CurrentRequired \ Action.Effects) U Action.Preconditions
+			//    Keep ALL preconditions (including those already true in CurrentWorldState)
+			//    so no earlier action in the plan can clobber them!
+			TMap<FGameplayTag, bool> NextRequired = CurrentRequired;
 			for (const TPair<FGameplayTag, bool>& Effect : Action->Effects)
 			{
-				NextUnsatisfied.Remove(Effect.Key);
+				NextRequired.Remove(Effect.Key);
 			}
 
 			bool bPreconditionConflict = false;
 			for (const TPair<FGameplayTag, bool>& Precond : Action->Preconditions)
 			{
-				if (const bool* ExistingReq = NextUnsatisfied.Find(Precond.Key))
+				if (const bool* ExistingReq = NextRequired.Find(Precond.Key))
 				{
 					if (*ExistingReq != Precond.Value)
 					{
@@ -859,9 +1108,9 @@ bool UGOAPPlannerComponent::BuildPlan(
 						break;
 					}
 				}
-				else if (!DoesWorldStateMatchEntry(CurrentWorldState, Precond.Key, Precond.Value))
+				else
 				{
-					NextUnsatisfied.Add(Precond.Key, Precond.Value);
+					NextRequired.Add(Precond.Key, Precond.Value);
 				}
 			}
 
@@ -870,24 +1119,43 @@ bool UGOAPPlannerComponent::BuildPlan(
 				continue;
 			}
 
+			const FString NextStateKey = MakeStateKey(NextRequired);
+			if (NextStateKey == CurrentStateKey)
+			{
+				// Zero-progress self-loop.
+				continue;
+			}
+
 			const float StepCost = FMath::Max(0.01f, Action->BaseCost);
 			const float NewG = CurrentG + StepCost;
-			const FString StateKey = MakeStateKey(NextUnsatisfied);
 
-			if (const float* PrevBestG = BestCostPerState.Find(StateKey))
+			if (const float* PrevBestG = BestCostPerState.Find(NextStateKey))
 			{
-				if (NewG >= *PrevBestG)
+				if (NewG >= *PrevBestG - KINDA_SMALL_NUMBER)
 				{
 					continue;
 				}
 			}
 
-			BestCostPerState.Add(StateKey, NewG);
+			float NextHCost = 0.0f;
+			if (!ComputeAdmissibleHeuristic(
+				NextRequired,
+				CurrentWorldState,
+				MinCostPerFact,
+				MinActionCost,
+				MaxEffectsPerAction,
+				NextHCost))
+			{
+				// At least one required precondition cannot be produced by any available action.
+				continue;
+			}
+
+			BestCostPerState.Add(NextStateKey, NewG);
 
 			FGOAPSearchNode NextNode;
-			NextNode.UnsatisfiedConditions = MoveTemp(NextUnsatisfied);
+			NextNode.RequiredConditions = MoveTemp(NextRequired);
 			NextNode.GCost = NewG;
-			NextNode.HCost = static_cast<float>(NextNode.UnsatisfiedConditions.Num());
+			NextNode.HCost = NextHCost;
 			NextNode.ParentIndex = CurrentNodeIdx;
 			NextNode.Action = Action;
 

@@ -49,6 +49,42 @@ public:
 	) const;
 
 	/**
+	 * Returns all eligible (activated and not yet satisfied) goals sorted by descending Priority.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI")
+	void GetRankedEligibleGoals(
+		const TMap<FGameplayTag, bool>& CurrentWorldState,
+		const TArray<UGOAPGoal*>& GoalSet,
+		TArray<UGOAPGoal*>& OutRankedGoals
+	) const;
+
+	/**
+	 * Evaluates eligible goals in descending priority order and returns the highest-priority goal
+	 * for which a valid, forward-verified action plan actually exists.
+	 * Automatically falls back to lower-priority achievable goals when a higher-priority goal has no valid plan.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI")
+	bool SelectBestAchievableGoalAndPlan(
+		const TMap<FGameplayTag, bool>& CurrentWorldState,
+		const TArray<UGOAPGoal*>& GoalSet,
+		const TArray<UGOAPAction*>& AvailableActions,
+		UGOAPGoal*& OutSelectedGoal,
+		TArray<UGOAPAction*>& OutPlan
+	);
+
+	/**
+	 * Forward-simulates Plan from CurrentWorldState, verifying that every action's preconditions
+	 * (and procedural checks) hold immediately before execution and that the resulting state satisfies GoalState.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI")
+	bool ValidatePlan(
+		const TMap<FGameplayTag, bool>& CurrentWorldState,
+		const TMap<FGameplayTag, bool>& GoalState,
+		const TArray<UGOAPAction*>& Plan,
+		FString& OutFailureReason
+	) const;
+
+	/**
 	 * Checks whether all key-value pairs in RequiredState match CurrentWorldState.
 	 * Missing keys in CurrentWorldState are treated as false.
 	 */
@@ -164,5 +200,14 @@ public:
 private:
 	static bool DoesWorldStateMatchEntry(const TMap<FGameplayTag, bool>& WorldState, const FGameplayTag& Tag, bool ExpectedValue);
 	static FString MakeStateKey(const TMap<FGameplayTag, bool>& State);
+	static FString MakeFactKey(const FGameplayTag& Tag, bool Value);
+	static bool ComputeAdmissibleHeuristic(
+		const TMap<FGameplayTag, bool>& RequiredConditions,
+		const TMap<FGameplayTag, bool>& CurrentWorldState,
+		const TMap<FString, float>& MinCostPerFact,
+		float MinActionCost,
+		int32 MaxEffectsPerAction,
+		float& OutHCost
+	);
 	bool PassesProceduralCheck(const UGOAPAction* Action, const TMap<FGameplayTag, bool>& CurrentWorldState) const;
 };
