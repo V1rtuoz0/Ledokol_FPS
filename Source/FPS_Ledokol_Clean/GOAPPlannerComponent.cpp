@@ -12,6 +12,14 @@
 #include "GameFramework/DamageType.h"
 #include "Kismet/GameplayStatics.h"
 #include "DrawDebugHelpers.h"
+#include "GameplayTagAssetInterface.h"
+#include "SmartObjectComponent.h"
+#include "SmartObjectRequestTypes.h"
+#include "SmartObjectSubsystem.h"
+#include "SmartObjectTypes.h"
+#include "GameplayBehavior.h"
+#include "GameplayBehaviorSubsystem.h"
+#include "GameplayBehaviorSmartObjectBehaviorDefinition.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogGOAPPlanner, Log, All);
 
@@ -398,13 +406,13 @@ bool UGOAPPlannerComponent::ResolveActionDestination(
 	const FVector PawnLocation = ControlledPawn->GetActorLocation();
 	const FName LocationKey = Action->ActionPayload.TargetLocationKey;
 
-	// 1. CoverLocation: require a valid cover coordinate or dynamically compute tactical cover behind walls
-	if (LocationKey == FName(TEXT("CoverLocation")))
+	// 1. SmartObjectLocation / CoverLocation: use claimed Smart Object slot coordinate or compute tactical cover behind walls
+	if (LocationKey == FName(TEXT("SmartObjectLocation")) || LocationKey == FName(TEXT("CoverLocation")))
 	{
 		FVector CoverTarget = SavedCoverLocation;
 		bool bUseCover = bHasValidCoverLocation;
 
-		if (!bUseCover && IsValid(TargetActor))
+		if (!bUseCover && LocationKey == FName(TEXT("CoverLocation")) && IsValid(TargetActor))
 		{
 			bUseCover = FindTacticalCoverPoint(AIController, TargetActor, 1400.0f, CoverTarget);
 		}
@@ -415,7 +423,7 @@ bool UGOAPPlannerComponent::ResolveActionDestination(
 		}
 
 		FNavLocation ProjectedCover;
-		if (NavSys->ProjectPointToNavigation(CoverTarget, ProjectedCover, FVector(150.0f, 150.0f, 250.0f)))
+		if (NavSys->ProjectPointToNavigation(CoverTarget, ProjectedCover, FVector(180.0f, 180.0f, 250.0f)))
 		{
 			OutDestination = ProjectedCover.Location;
 			return true;
@@ -857,12 +865,18 @@ void UGOAPPlannerComponent::ShutdownAndDestroyAIController(AAIController* AICont
 
 	if (UWorld* World = AIController->GetWorld())
 	{
-		// 1. Wipe all active timers & latent actions (Delay, AIMoveTo, etc.) owned by this controller
+		// 1. Abort any active GameplayBehaviors on the dying pawn so Smart Object tasks release their slots cleanly
+		if (APawn* DyingPawn = AIController->GetPawn())
+		{
+			StopActiveGameplayBehaviors(DyingPawn);
+		}
+
+		// 2. Wipe all active timers & latent actions (Delay, AIMoveTo, etc.) owned by this controller
 		World->GetTimerManager().ClearAllTimersForObject(AIController);
 		World->GetLatentActionManager().RemoveActionsForObject(AIController);
 	}
 
-	// 2. Stop BrainComponent (StateTree / BehaviorTree) if running
+	// 3. Stop BrainComponent (StateTree / BehaviorTree) if running
 	if (UBrainComponent* Brain = AIController->GetBrainComponent())
 	{
 		Brain->StopLogic(TEXT("BotDied"));
@@ -870,7 +884,7 @@ void UGOAPPlannerComponent::ShutdownAndDestroyAIController(AAIController* AICont
 		Brain->SetComponentTickEnabled(false);
 	}
 
-	// 3. Forget all perception stimuli & deactivate AIPerceptionComponent
+	// 4. Forget all perception stimuli & deactivate AIPerceptionComponent
 	if (UAIPerceptionComponent* Perception = AIController->GetAIPerceptionComponent())
 	{
 		Perception->ForgetAll();
@@ -878,13 +892,316 @@ void UGOAPPlannerComponent::ShutdownAndDestroyAIController(AAIController* AICont
 		Perception->SetComponentTickEnabled(false);
 	}
 
-	// 4. Stop movement, clear focus, disable tick, unpossess ragdoll pawn, and ACTUALLY destroy in C++
+	// 5. Stop movement, clear focus, disable tick, unpossess ragdoll pawn, and ACTUALLY destroy in C++
 	// (Note: Blueprint K2_DestroyActor is an intentional no-op on AController, whereas C++ Destroy() removes it!)
 	AIController->StopMovement();
 	AIController->ClearFocus(EAIFocusPriority::Gameplay);
 	AIController->SetActorTickEnabled(false);
 	AIController->UnPossess();
 	AIController->Destroy();
+}
+
+bool UGOAPPlannerComponent::FindAndClaimNearestSmartObject(
+	AAIController* AIController,
+	float SearchRadius,
+	FGameplayTagQuery ActivityRequirements,
+	FSmartObjectClaimHandle& OutClaimHandle,
+	FTransform& OutSlotTransform,
+	AActor*& OutSmartObjectOwner)
+{
+	OutClaimHandle.Invalidate();
+	OutSlotTransform = FTransform::Identity;
+	OutSmartObjectOwner = nullptr;
+
+	if (!IsValid(AIController))
+	{
+		return false;
+	}
+
+	APawn* ControlledPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(ControlledPawn) || !IsValid(World))
+	{
+		return false;
+	}
+
+	USmartObjectSubsystem* SmartObjectSubsystem = USmartObjectSubsystem::GetCurrent(World);
+	if (!IsValid(SmartObjectSubsystem))
+	{
+		return false;
+	}
+
+	const float EffectiveRadius = FMath::Max(150.0f, SearchRadius);
+	const FVector PawnLocation = ControlledPawn->GetActorLocation();
+	const FVector SearchExtent(EffectiveRadius, EffectiveRadius, FMath::Min(EffectiveRadius, 600.0f));
+
+	FSmartObjectRequestFilter Filter;
+	Filter.ClaimPriority = ESmartObjectClaimPriority::Normal;
+	Filter.BehaviorDefinitionClasses = { UGameplayBehaviorSmartObjectBehaviorDefinition::StaticClass() };
+	Filter.ActivityRequirements = ActivityRequirements;
+	if (const IGameplayTagAssetInterface* TagAsset = Cast<const IGameplayTagAssetInterface>(ControlledPawn))
+	{
+		TagAsset->GetOwnedGameplayTags(Filter.UserTags);
+	}
+
+	const FSmartObjectRequest Request(FBox::BuildAABB(PawnLocation, SearchExtent), Filter);
+	const FSmartObjectActorUserData ActorUserData(ControlledPawn);
+	const FConstStructView UserDataView = FConstStructView::Make(ActorUserData);
+
+	TArray<FSmartObjectRequestResult> Results;
+	if (!SmartObjectSubsystem->FindSmartObjects(Request, Results, UserDataView) || Results.IsEmpty())
+	{
+		return false;
+	}
+
+	// Sort candidates by squared distance to the AI pawn so the nearest free Smart Object slot wins.
+	struct FCandidateSlot
+	{
+		FSmartObjectRequestResult Result;
+		FTransform SlotTransform;
+		double DistSq = DBL_MAX;
+	};
+
+	TArray<FCandidateSlot> Candidates;
+	Candidates.Reserve(Results.Num());
+	for (const FSmartObjectRequestResult& Res : Results)
+	{
+		if (!Res.IsValid())
+		{
+			continue;
+		}
+		if (SmartObjectSubsystem->GetSlotState(Res.SlotHandle) != ESmartObjectSlotState::Free)
+		{
+			continue;
+		}
+		const TOptional<FTransform> OptXf = SmartObjectSubsystem->GetSlotTransform(Res);
+		if (!OptXf.IsSet())
+		{
+			continue;
+		}
+		FTransform CleanXf = OptXf.GetValue();
+		CleanXf.SetScale3D(FVector::OneVector);
+		Candidates.Add({ Res, CleanXf, FVector::DistSquared(PawnLocation, CleanXf.GetLocation()) });
+	}
+
+	Candidates.Sort([](const FCandidateSlot& A, const FCandidateSlot& B)
+	{
+		return A.DistSq < B.DistSq;
+	});
+
+	for (const FCandidateSlot& Cand : Candidates)
+	{
+		const FSmartObjectClaimHandle ClaimHandle = SmartObjectSubsystem->MarkSlotAsClaimed(
+			Cand.Result.SlotHandle,
+			ESmartObjectClaimPriority::Normal,
+			UserDataView
+		);
+		if (ClaimHandle.IsValid())
+		{
+			OutClaimHandle = ClaimHandle;
+			OutSlotTransform = Cand.SlotTransform;
+			const USmartObjectComponent* Comp = SmartObjectSubsystem->GetSmartObjectComponent(ClaimHandle);
+			OutSmartObjectOwner = Comp ? Comp->GetOwner() : nullptr;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool UGOAPPlannerComponent::ClaimSmartObjectOnActor(
+	AAIController* AIController,
+	AActor* SmartObjectActor,
+	FSmartObjectClaimHandle& OutClaimHandle,
+	FTransform& OutSlotTransform)
+{
+	OutClaimHandle.Invalidate();
+	OutSlotTransform = FTransform::Identity;
+
+	if (!IsValid(AIController) || !IsValid(SmartObjectActor))
+	{
+		return false;
+	}
+
+	APawn* ControlledPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(ControlledPawn) || !IsValid(World))
+	{
+		return false;
+	}
+
+	USmartObjectComponent* SOComp = SmartObjectActor->FindComponentByClass<USmartObjectComponent>();
+	if (!IsValid(SOComp) || !SOComp->GetRegisteredHandle().IsValid())
+	{
+		return false;
+	}
+
+	USmartObjectSubsystem* SmartObjectSubsystem = USmartObjectSubsystem::GetCurrent(World);
+	if (!IsValid(SmartObjectSubsystem))
+	{
+		return false;
+	}
+
+	FSmartObjectRequestFilter Filter;
+	Filter.ClaimPriority = ESmartObjectClaimPriority::Normal;
+	Filter.BehaviorDefinitionClasses = { UGameplayBehaviorSmartObjectBehaviorDefinition::StaticClass() };
+	if (const IGameplayTagAssetInterface* TagAsset = Cast<const IGameplayTagAssetInterface>(ControlledPawn))
+	{
+		TagAsset->GetOwnedGameplayTags(Filter.UserTags);
+	}
+
+	const FSmartObjectActorUserData ActorUserData(ControlledPawn);
+	const FConstStructView UserDataView = FConstStructView::Make(ActorUserData);
+
+	TArray<FSmartObjectSlotHandle> SlotHandles;
+	SmartObjectSubsystem->FindSlots(SOComp->GetRegisteredHandle(), Filter, SlotHandles, UserDataView);
+	if (SlotHandles.IsEmpty())
+	{
+		return false;
+	}
+
+	const FVector PawnLocation = ControlledPawn->GetActorLocation();
+	FSmartObjectSlotHandle BestSlot;
+	FTransform BestXf = FTransform::Identity;
+	double BestDistSq = DBL_MAX;
+
+	for (const FSmartObjectSlotHandle& Slot : SlotHandles)
+	{
+		if (SmartObjectSubsystem->GetSlotState(Slot) != ESmartObjectSlotState::Free)
+		{
+			continue;
+		}
+		const TOptional<FTransform> OptXf = SmartObjectSubsystem->GetSlotTransform(Slot);
+		if (!OptXf.IsSet())
+		{
+			continue;
+		}
+		FTransform CleanXf = OptXf.GetValue();
+		CleanXf.SetScale3D(FVector::OneVector);
+		const double DistSq = FVector::DistSquared(PawnLocation, CleanXf.GetLocation());
+		if (DistSq < BestDistSq)
+		{
+			BestDistSq = DistSq;
+			BestSlot = Slot;
+			BestXf = CleanXf;
+		}
+	}
+
+	if (!BestSlot.IsValid())
+	{
+		return false;
+	}
+
+	const FSmartObjectClaimHandle ClaimHandle = SmartObjectSubsystem->MarkSlotAsClaimed(
+		BestSlot,
+		ESmartObjectClaimPriority::Normal,
+		UserDataView
+	);
+	if (!ClaimHandle.IsValid())
+	{
+		return false;
+	}
+
+	OutClaimHandle = ClaimHandle;
+	OutSlotTransform = BestXf;
+	return true;
+}
+
+bool UGOAPPlannerComponent::ReleaseSmartObjectClaim(
+	AAIController* AIController,
+	FSmartObjectClaimHandle& ClaimHandle)
+{
+	if (!ClaimHandle.IsValid())
+	{
+		return false;
+	}
+
+	bool bReleased = false;
+	if (IsValid(AIController))
+	{
+		if (UWorld* World = AIController->GetWorld())
+		{
+			if (USmartObjectSubsystem* SmartObjectSubsystem = USmartObjectSubsystem::GetCurrent(World))
+			{
+				bReleased = SmartObjectSubsystem->MarkSlotAsFree(ClaimHandle);
+			}
+		}
+	}
+
+	ClaimHandle.Invalidate();
+	return bReleased;
+}
+
+bool UGOAPPlannerComponent::IsSmartObjectClaimValid(
+	AAIController* AIController,
+	const FSmartObjectClaimHandle& ClaimHandle) const
+{
+	if (!ClaimHandle.IsValid() || !IsValid(AIController))
+	{
+		return false;
+	}
+
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(World))
+	{
+		return false;
+	}
+
+	USmartObjectSubsystem* SmartObjectSubsystem = USmartObjectSubsystem::GetCurrent(World);
+	return IsValid(SmartObjectSubsystem) && SmartObjectSubsystem->IsClaimedSmartObjectValid(ClaimHandle);
+}
+
+bool UGOAPPlannerComponent::GetClaimedSmartObjectSlotTransform(
+	AAIController* AIController,
+	const FSmartObjectClaimHandle& ClaimHandle,
+	FTransform& OutSlotTransform) const
+{
+	OutSlotTransform = FTransform::Identity;
+	if (!ClaimHandle.IsValid() || !IsValid(AIController))
+	{
+		return false;
+	}
+
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(World))
+	{
+		return false;
+	}
+
+	USmartObjectSubsystem* SmartObjectSubsystem = USmartObjectSubsystem::GetCurrent(World);
+	if (!IsValid(SmartObjectSubsystem))
+	{
+		return false;
+	}
+
+	const TOptional<FTransform> OptXf = SmartObjectSubsystem->GetSlotTransform(ClaimHandle);
+	if (!OptXf.IsSet())
+	{
+		return false;
+	}
+
+	OutSlotTransform = OptXf.GetValue();
+	OutSlotTransform.SetScale3D(FVector::OneVector);
+	return true;
+}
+
+void UGOAPPlannerComponent::StopActiveGameplayBehaviors(AActor* Avatar)
+{
+	if (!IsValid(Avatar))
+	{
+		return;
+	}
+
+	UWorld* World = Avatar->GetWorld();
+	if (!IsValid(World))
+	{
+		return;
+	}
+
+	if (UGameplayBehaviorSubsystem* BehaviorSubsystem = UGameplayBehaviorSubsystem::GetCurrent(World))
+	{
+		BehaviorSubsystem->StopBehavior(*Avatar, nullptr);
+	}
 }
 
 bool UGOAPPlannerComponent::BuildPlan(

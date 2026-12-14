@@ -436,6 +436,19 @@ bool FGOAPTest_EdgeCases::RunTest(const FString& Parameters)
 	// Unproducible goal tag -> fast prune returns false
 	TestFalse(TEXT("Unproducible goal tag returns false"),
 		Planner->BuildPlan({}, { { T_TargetDead, true } }, { MoveToCover }, Plan));
+
+	// Smart Object claim helpers reject invalid handles / null controllers safely
+	FSmartObjectClaimHandle InvalidClaim;
+	FTransform DummyXf;
+	AActor* DummyOwner = nullptr;
+	TestFalse(TEXT("IsSmartObjectClaimValid returns false for invalid handle"),
+		Planner->IsSmartObjectClaimValid(nullptr, InvalidClaim));
+	TestFalse(TEXT("FindAndClaimNearestSmartObject returns false for null controller"),
+		Planner->FindAndClaimNearestSmartObject(nullptr, 1000.0f, FGameplayTagQuery(), InvalidClaim, DummyXf, DummyOwner));
+	TestFalse(TEXT("ClaimSmartObjectOnActor returns false for null actor"),
+		Planner->ClaimSmartObjectOnActor(nullptr, nullptr, InvalidClaim, DummyXf));
+	TestFalse(TEXT("ReleaseSmartObjectClaim returns false for invalid handle"),
+		Planner->ReleaseSmartObjectClaim(nullptr, InvalidClaim));
 	return true;
 }
 

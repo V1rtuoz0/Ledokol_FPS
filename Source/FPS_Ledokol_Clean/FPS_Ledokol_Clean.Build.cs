@@ -8,7 +8,21 @@ public class FPS_Ledokol_Clean : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
-        PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "GameplayTags", "AIModule", "NavigationSystem", "AnimGraphRuntime" });
+        PublicDependencyModuleNames.AddRange(new string[] {
+            "Core",
+            "CoreUObject",
+            "Engine",
+            "InputCore",
+            "EnhancedInput",
+            "GameplayTags",
+            "AIModule",
+            "NavigationSystem",
+            "AnimGraphRuntime",
+            "GameplayTasks",
+            "SmartObjectsModule",
+            "GameplayBehaviorsModule",
+            "GameplayBehaviorSmartObjectsModule"
+        });
 
 		PrivateDependencyModuleNames.AddRange(new string[] {  });
 

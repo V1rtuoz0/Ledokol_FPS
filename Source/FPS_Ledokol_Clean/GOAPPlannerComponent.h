@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "GameplayTagContainer.h"
+#include "SmartObjectRuntime.h"
 #include "GOAPAction.h"
 #include "GOAPGoal.h"
 #include "GOAPPlannerComponent.generated.h"
@@ -192,10 +193,70 @@ public:
 	 * Completely shuts down and destroys an AIController from C++ when its pawn dies.
 	 * (Blueprint's DestroyActor / AController::K2_DestroyActor is an intentional engine no-op,
 	 * so C++ Destroy() is required to actually remove the dead AIController from the scene,
-	 * along with clearing all timers, latent actions, perception stimuli, and brain logic.)
+	 * along with clearing all timers, latent actions, active Smart Object behaviors, perception stimuli, and brain logic.)
 	 */
 	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Combat")
 	void ShutdownAndDestroyAIController(AAIController* AIController);
+
+	/**
+	 * Queries Unreal Engine's USmartObjectSubsystem around the AI pawn for the nearest free Smart Object slot
+	 * supporting GameplayBehaviorSmartObjectBehaviorDefinition (and optional ActivityRequirements),
+	 * claims it, and outputs its official FSmartObjectClaimHandle, world slot Transform, and owning Actor.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP AI|SmartObject")
+	bool FindAndClaimNearestSmartObject(
+		AAIController* AIController,
+		float SearchRadius,
+		FGameplayTagQuery ActivityRequirements,
+		FSmartObjectClaimHandle& OutClaimHandle,
+		FTransform& OutSlotTransform,
+		AActor*& OutSmartObjectOwner
+	);
+
+	/**
+	 * Finds and claims the nearest free Smart Object slot on a specific scene Actor carrying a USmartObjectComponent.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP AI|SmartObject")
+	bool ClaimSmartObjectOnActor(
+		AAIController* AIController,
+		AActor* SmartObjectActor,
+		FSmartObjectClaimHandle& OutClaimHandle,
+		FTransform& OutSlotTransform
+	);
+
+	/**
+	 * Releases a claimed or occupied Smart Object slot back to USmartObjectSubsystem and invalidates ClaimHandle.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP AI|SmartObject")
+	bool ReleaseSmartObjectClaim(
+		AAIController* AIController,
+		UPARAM(ref) FSmartObjectClaimHandle& ClaimHandle
+	);
+
+	/**
+	 * Returns true if ClaimHandle is valid and still active inside USmartObjectSubsystem.
+	 */
+	UFUNCTION(BlueprintPure, Category = "GOAP AI|SmartObject")
+	bool IsSmartObjectClaimValid(
+		AAIController* AIController,
+		const FSmartObjectClaimHandle& ClaimHandle
+	) const;
+
+	/**
+	 * Returns the world transform (normalized to unit scale) of the claimed Smart Object slot.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP AI|SmartObject")
+	bool GetClaimedSmartObjectSlotTransform(
+		AAIController* AIController,
+		const FSmartObjectClaimHandle& ClaimHandle,
+		FTransform& OutSlotTransform
+	) const;
+
+	/**
+	 * Immediately stops/aborts all running GameplayBehaviors on Avatar (used on abort or death).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|SmartObject")
+	void StopActiveGameplayBehaviors(AActor* Avatar);
 
 private:
 	static bool DoesWorldStateMatchEntry(const TMap<FGameplayTag, bool>& WorldState, const FGameplayTag& Tag, bool ExpectedValue);
