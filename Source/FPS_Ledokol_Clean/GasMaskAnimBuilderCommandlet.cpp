@@ -33,6 +33,11 @@
 #include "EdGraph/EdGraph.h"
 #include "EdGraphNode_Comment.h"
 #include "EdGraphSchema_K2.h"
+#include "Engine/BlueprintGeneratedClass.h"
+#include "Engine/Engine.h"
+#include "Engine/SCS_Node.h"
+#include "Engine/SimpleConstructionScript.h"
+#include "Components/ActorComponent.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/CompilerResultsLog.h"
@@ -653,6 +658,163 @@ int32 UGasMaskAnimBuilderCommandlet::Main(const FString& Params)
 
 	const bool bDryRun = FParse::Param(*Params, TEXT("DryRun"));
 	const bool bOverwriteExisting = FParse::Param(*Params, TEXT("OverwriteExisting")) || FParse::Param(*Params, TEXT("Force"));
+	const bool bRepairSCS = FParse::Param(*Params, TEXT("RepairSCS"));
+
+	// =========================================================================
+	// Optional Mode: -RepairSCS
+	// Repairs Blueprint SCS component templates whose ObjectFlags erroneously include
+	// RF_ClassDefaultObject (e.g. 'Default__GOAPPlannerComponent' causing packaged EDL crash
+	// "ExportObject.TemplateObject: 'Default__ActorComponent' is not a child of class: 'GOAPPlannerComponent'"),
+	// and fixes missing EdGraphNode NodeGuids for deterministic cooking.
+	// =========================================================================
+	if (bRepairSCS)
+	{
+		UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("=== Starting Blueprint SCS Template & Deterministic-Cook Repair (-RepairSCS) ==="));
+		IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+		AssetRegistry.SearchAllAssets(true);
+
+		TArray<FAssetData> AllAssets;
+		AssetRegistry.GetAssetsByPath(FName(TEXT("/Game")), AllAssets, true);
+
+		int32 CheckedBPs = 0;
+		int32 FixedBPs = 0;
+		int32 CompileFailures = 0;
+
+		for (const FAssetData& AD : AllAssets)
+		{
+			const FName AssetClass = AD.AssetClassPath.GetAssetName();
+			if (AssetClass != TEXT("Blueprint") && AssetClass != TEXT("WidgetBlueprint") && AssetClass != TEXT("AnimBlueprint"))
+			{
+				continue;
+			}
+
+			UBlueprint* BP = Cast<UBlueprint>(AD.GetAsset());
+			if (!BP)
+			{
+				continue;
+			}
+			++CheckedBPs;
+
+			bool bModified = false;
+			bool bStructuralChange = false;
+
+			// 1. Repair corrupted SCS component templates in-place (preserving VariableName, VariableGuid & all graph wires!)
+			if (BP->SimpleConstructionScript && BP->GeneratedClass)
+			{
+				UBlueprintGeneratedClass* BPGC = Cast<UBlueprintGeneratedClass>(BP->GeneratedClass);
+				for (USCS_Node* Node : BP->SimpleConstructionScript->GetAllNodes())
+				{
+					if (!Node || !Node->ComponentClass || !Node->ComponentTemplate)
+					{
+						continue;
+					}
+
+					UActorComponent* OldTemplate = Node->ComponentTemplate;
+					const UObject* OldArch = OldTemplate->GetArchetype();
+					const bool bHasCDOFlag = OldTemplate->HasAnyFlags(RF_ClassDefaultObject);
+					const bool bBadName = OldTemplate->GetName().StartsWith(TEXT("Default__"));
+					const bool bBadArch = !OldArch || !OldArch->IsA(Node->ComponentClass);
+
+					if (bHasCDOFlag || bBadName || bBadArch)
+					{
+						const FName CleanName = *(Node->GetVariableName().ToString() + USimpleConstructionScript::ComponentTemplateNameSuffix);
+						UE_LOG(LogGasMaskAnimBuilder, Warning,
+							TEXT("[RepairSCS] %s: Replacing corrupted SCS template '%s' (Flags=0x%08X, Arch='%s') -> '%s' (Class=%s)"),
+							*BP->GetPathName(),
+							*OldTemplate->GetName(),
+							static_cast<uint32>(OldTemplate->GetFlags()),
+							*GetNameSafe(OldArch),
+							*CleanName.ToString(),
+							*Node->ComponentClass->GetName());
+
+						UActorComponent* NewTemplate = NewObject<UActorComponent>(
+							BPGC,
+							Node->ComponentClass,
+							CleanName,
+							RF_ArchetypeObject | RF_Public | RF_Transactional);
+
+						UEngine::CopyPropertiesForUnrelatedObjects(OldTemplate, NewTemplate);
+
+						Node->Modify();
+						Node->ComponentTemplate = NewTemplate;
+
+						// Purge the corrupted template completely out of BPGC so it cannot be serialized into the ExportMap
+						OldTemplate->ClearFlags(RF_Public | RF_Standalone | RF_ClassDefaultObject | RF_ArchetypeObject);
+						OldTemplate->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+						OldTemplate->MarkAsGarbage();
+
+						bModified = true;
+						bStructuralChange = true;
+					}
+				}
+			}
+
+			// 2. Ensure all EdGraphNodes have valid NodeGuids for deterministic cooking
+			TArray<UEdGraph*> AllGraphs;
+			BP->GetAllGraphs(AllGraphs);
+			for (UEdGraph* Graph : AllGraphs)
+			{
+				if (!Graph)
+				{
+					continue;
+				}
+				for (UEdGraphNode* Node : Graph->Nodes)
+				{
+					if (Node && !Node->NodeGuid.IsValid())
+					{
+						Node->Modify();
+						Node->CreateNewGuid();
+						bModified = true;
+						UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("[RepairSCS] %s: Assigned missing NodeGuid on %s"), *BP->GetPathName(), *Node->GetName());
+					}
+				}
+			}
+
+			if (bModified)
+			{
+				if (bStructuralChange)
+				{
+					FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+				}
+				else
+				{
+					FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+				}
+
+				FCompilerResultsLog CompileResults;
+				FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::None, &CompileResults);
+				if (BP->Status == BS_Error || CompileResults.NumErrors > 0)
+				{
+					UE_LOG(LogGasMaskAnimBuilder, Error, TEXT("[RepairSCS] Compile FAILED for %s (%d errors) — NOT saving!"), *BP->GetPathName(), CompileResults.NumErrors);
+					++CompileFailures;
+					continue;
+				}
+
+				if (!bDryRun)
+				{
+					if (SavePackageToDisk(BP->GetOutermost(), BP))
+					{
+						++FixedBPs;
+						UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("[RepairSCS] Repaired, compiled (0 errors), and saved: %s"), *BP->GetPathName());
+					}
+					else
+					{
+						++CompileFailures;
+					}
+				}
+				else
+				{
+					++FixedBPs;
+					UE_LOG(LogGasMaskAnimBuilder, Display, TEXT("[RepairSCS][DryRun] Verified repair & compile (0 errors) for: %s"), *BP->GetPathName());
+				}
+			}
+		}
+
+		UE_LOG(LogGasMaskAnimBuilder, Display,
+			TEXT("=== RepairSCS Complete: Checked=%d, Fixed=%d, Failures=%d ==="),
+			CheckedBPs, FixedBPs, CompileFailures);
+		return CompileFailures > 0 ? 1 : 0;
+	}
 
 	// =========================================================================
 	// 0. Non-Destructive Guard: refuse to overwrite existing assets unless explicit flag is passed
