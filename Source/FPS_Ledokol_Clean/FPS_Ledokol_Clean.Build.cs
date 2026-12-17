@@ -11,7 +11,7 @@ public class FPS_Ledokol_Clean : ModuleRules
         PublicDependencyModuleNames.AddRange(new string[] {
             "Core",
             "CoreUObject",
-            "Engine",
+            "Engine", "Niagara",
             "InputCore",
             "EnhancedInput",
             "GameplayTags",
