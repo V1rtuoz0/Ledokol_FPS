@@ -104,6 +104,10 @@ private:
     TWeakObjectPtr<UAudioComponent> Action;
     TWeakObjectPtr<UPointLightComponent> Light;
     float LightTime = 0;
+    float LightDuration = 0;
+    float LightPeakLumens = 0;
+    uint64 LightStartFrame = 0;
+    bool bFadeLight = true;
     int32 LastShot = INDEX_NONE;
     int32 ShotCount = 0;
     int32 ImpactCount = 0;

@@ -8,6 +8,7 @@
 #include "Components/DecalComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
+#include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Sound/SoundBase.h"
@@ -16,6 +17,14 @@
 
 namespace
 {
+TAutoConsoleVariable<float> CVarPlayerMuzzleLightScale(
+    TEXT("Arktika.PlayerMuzzleLightScale"), 1.0f,
+    TEXT("Player muzzle point light only: 0 = particles only, 1 = full profile intensity."));
+
+TAutoConsoleVariable<int32> CVarMuzzleLightFade(
+    TEXT("Arktika.MuzzleLightFade"), 1,
+    TEXT("Muzzle light on subsequent shots: 0 = hard cutoff, 1 = quadratic fade."));
+
 UWeaponFeedbackProfile* ResolveFeedback(UDataAsset* Config, UWeaponFeedbackProfile* Catalog)
 {
     if (!Config || !Catalog) return nullptr;
@@ -158,18 +167,36 @@ void UWeaponFeedbackComponent::Play(UWeaponFeedbackProfile* P,EWeaponCue Cue)
     if (!PlayParticles(GetWorld(), P->SmokeFX, Tip, FVector::UpVector))
         Sprite(P,P->Smoke,Tip,FVector(0,0,17)+Aim.Vector()*16,1,7,21,5,5);
     Sprite(P,P->Shell,Port,Aim.RotateVector(FVector(-40,210,130)),1.6f,P->ShellSize,0,8,4,980,true);
+    // Keep the muzzle particles and casing independent of the optional local light.
+    const float Scale = AI ? 1.f : FMath::Clamp(CVarPlayerMuzzleLightScale.GetValueOnGameThread(), 0.f, 1.f);
+    const float Lumens = P->LightLumens * Scale;
+    if (Lumens <= 0.f || P->LightSeconds <= 0.f)
+    {
+        if (Light.IsValid()) Light->SetIntensity(0.f);
+        LightTime = 0.f;
+        SetComponentTickEnabled(!Sprites.IsEmpty());
+        return;
+    }
     if (!Light.IsValid())
     {
         Light=NewObject<UPointLightComponent>(GetOwner());
         Light->SetCastShadows(false);
+        // Keep the brief muzzle flash out of Lumen and volumetric fog history.
+        Light->SetAffectGlobalIllumination(false);
+        Light->SetIndirectLightingIntensity(0.0f);
+        Light->SetVolumetricScatteringIntensity(0.0f);
         Light->SetIntensityUnits(ELightUnits::Lumens);
         Light->SetLightColor(FLinearColor(1,.48f,.19f));
         Light->RegisterComponent();
     }
     Light->SetWorldLocation(Tip);
     Light->SetAttenuationRadius(P->LightRadius);
-    Light->SetIntensity(P->LightLumens);
-    LightTime=P->LightSeconds;
+    LightPeakLumens = Lumens;
+    LightDuration = P->LightSeconds;
+    LightTime = LightDuration;
+    LightStartFrame = GFrameCounter;
+    bFadeLight = CVarMuzzleLightFade.GetValueOnGameThread() != 0;
+    Light->SetIntensity(LightPeakLumens);
     SetComponentTickEnabled(true);
 }
 
@@ -206,7 +233,15 @@ void UWeaponFeedbackComponent::Sprite(UWeaponFeedbackProfile* P,UMaterialInterfa
 void UWeaponFeedbackComponent::TickComponent(float Delta,ELevelTick Type,FActorComponentTickFunction* Tick)
 {
     Super::TickComponent(Delta,Type,Tick);
-    if (LightTime>0 && (LightTime-=Delta)<=0 && Light.IsValid()) Light->SetIntensity(0);
+    // A shot can arrive before PostUpdateWork. Show its peak for the firing frame.
+    if (LightTime > 0.f && GFrameCounter != LightStartFrame)
+    {
+        LightTime = FMath::Max(0.f, LightTime - Delta);
+        if (Light.IsValid() && (bFadeLight || LightTime == 0.f))
+        {
+            Light->SetIntensity(LightPeakLumens * FMath::Square(LightTime / LightDuration));
+        }
+    }
     const auto* Camera=UGameplayStatics::GetPlayerCameraManager(this,0);
     for(int32 i=Sprites.Num()-1;i>=0;--i)
     {
