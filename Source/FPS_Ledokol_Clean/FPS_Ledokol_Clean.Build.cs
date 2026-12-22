@@ -13,6 +13,7 @@ public class FPS_Ledokol_Clean : ModuleRules
             "CoreUObject",
             "Engine", "Niagara",
             "InputCore",
+            "UMG", "SlateCore", "Slate",
             "EnhancedInput",
             "GameplayTags",
             "AIModule",
