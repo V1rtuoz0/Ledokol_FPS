@@ -3,6 +3,7 @@
 #include "AIAgentPreset.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
+#include "Sound/SoundBase.h"
 
 float UAIAgentPreset::ClampPresetMoveSpeed(float DesiredSpeed) const
 {
@@ -11,6 +12,19 @@ float UAIAgentPreset::ClampPresetMoveSpeed(float DesiredSpeed) const
 		: FMath::Clamp(MaxAllowedMoveSpeed, 80.0f, 195.0f);
 
 	return FMath::Clamp(DesiredSpeed, 80.0f, HardCap);
+}
+
+USoundBase* UAIAgentPreset::GetCalloutSound(FName CalloutKey) const
+{
+	if (CalloutKey.IsNone())
+	{
+		return nullptr;
+	}
+	if (const TObjectPtr<USoundBase>* Found = TacticalCalloutSounds.Find(CalloutKey))
+	{
+		return Found->Get();
+	}
+	return nullptr;
 }
 
 float UAIAgentPreset::GetDamageMultiplierForBone(FName BoneName, FName& OutHitZoneName) const
@@ -68,6 +82,25 @@ bool UAIAgentPreset::ComputeAIAimShot(
 	float& OutSpreadAngleDeg,
 	float& OutEffectiveHitProbability) const
 {
+	return ComputeAIAimShotEx(
+		MuzzleLocation,
+		TargetActor,
+		bIsInCover,
+		/*bIsMoving=*/false,
+		OutAimDirection,
+		OutSpreadAngleDeg,
+		OutEffectiveHitProbability);
+}
+
+bool UAIAgentPreset::ComputeAIAimShotEx(
+	const FVector& MuzzleLocation,
+	AActor* TargetActor,
+	bool bIsInCover,
+	bool bIsMoving,
+	FVector& OutAimDirection,
+	float& OutSpreadAngleDeg,
+	float& OutEffectiveHitProbability) const
+{
 	OutAimDirection = FVector::ForwardVector;
 	OutSpreadAngleDeg = bIsInCover ? AISpreadAngleCovered : AISpreadAngleStanding;
 	OutEffectiveHitProbability = 0.0f;
@@ -102,6 +135,10 @@ bool UAIAgentPreset::ComputeAIAimShot(
 		{
 			EffectiveProb += FMath::Clamp(CoveredAccuracyBonus, 0.0f, 0.5f);
 		}
+		if (bIsMoving)
+		{
+			EffectiveProb *= FMath::Clamp(RepositionAccuracyScale, 0.1f, 1.0f);
+		}
 		EffectiveProb = FMath::Clamp(EffectiveProb, 0.0f, 1.0f);
 	}
 
@@ -113,7 +150,8 @@ bool UAIAgentPreset::ComputeAIAimShot(
 	if (bRollHit)
 	{
 		OutAimDirection = DirectDir;
-		OutSpreadAngleDeg = FMath::Max(0.0f, bIsInCover ? AISpreadAngleCovered : AISpreadAngleStanding);
+		const float BaseSpread = FMath::Max(0.0f, bIsInCover ? AISpreadAngleCovered : AISpreadAngleStanding);
+		OutSpreadAngleDeg = bIsMoving ? (BaseSpread + 1.6f) : BaseSpread;
 		return true;
 	}
 
@@ -141,4 +179,16 @@ bool UAIAgentPreset::ComputeAIAimShot(
 	OutAimDirection = (DirectDir * FMath::Cos(MissRad) + OffsetPerp * FMath::Sin(MissRad)).GetSafeNormal();
 	OutSpreadAngleDeg = 0.75f;
 	return false;
+}
+
+void UAIAgentPreset::ComputeSuppressiveLocationShot(
+	const FVector& MuzzleLocation,
+	const FVector& TargetLocation,
+	FVector& OutAimDirection,
+	float& OutSpreadAngleDeg) const
+{
+	const FVector AimTarget = TargetLocation + FVector(0.0f, 0.0f, 55.0f);
+	const FVector Delta = AimTarget - MuzzleLocation;
+	OutAimDirection = Delta.IsNearlyZero() ? FVector::ForwardVector : Delta.GetSafeNormal();
+	OutSpreadAngleDeg = FMath::Max(2.8f, AISpreadAngleStanding + 1.2f);
 }

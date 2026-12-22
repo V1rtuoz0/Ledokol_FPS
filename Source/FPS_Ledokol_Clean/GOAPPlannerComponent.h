@@ -11,6 +11,19 @@
 #include "GOAPPlannerComponent.generated.h"
 
 /**
+ * Dynamic tactical squad roles assigned by the F.E.A.R.-style Global Squad Coordinator.
+ */
+UENUM(BlueprintType)
+enum class EGOAPSquadRole : uint8
+{
+	None         UMETA(DisplayName = "None"),
+	Suppressor   UMETA(DisplayName = "Suppressor (Pin Target)"),
+	FlankerLeft  UMETA(DisplayName = "Flanker Left"),
+	FlankerRight UMETA(DisplayName = "Flanker Right"),
+	Assault      UMETA(DisplayName = "Assault")
+};
+
+/**
  * C++ GOAP Planner Component (Layer 3 - Brain).
  * Implements backward A* search from GoalState to CurrentWorldState using Action BaseCost
  * and optional procedural precondition checks.
@@ -317,6 +330,112 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "GOAP AI|SmartObject")
 	void StopActiveGameplayBehaviors(AActor* Avatar);
+
+	// =========================================================================
+	// F.E.A.R. Global Squad Coordinator, Liveliness & Dynamic Awareness
+	// =========================================================================
+
+	/** Registers this AIController in the world's global F.E.A.R. Squad Coordinator. */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Squad")
+	void RegisterSquadMember(AAIController* AIController, FName ArchetypeName);
+
+	/** Removes this AIController from the world's global Squad Coordinator (auto-called on death). */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Squad")
+	void UnregisterSquadMember(AAIController* AIController);
+
+	/**
+	 * Propagates enemy contact to all nearby living squadmates within AlertRadius so allies
+	 * immediately respond to spotting/gunfire instead of standing idle until direct sight triggers.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Squad")
+	void ReportEnemySpottedToSquad(
+		AAIController* Spotter,
+		AActor* TargetActor,
+		const FVector& EnemyLocation,
+		float AlertRadius,
+		TArray<AAIController*>& OutAlertedAllies
+	);
+
+	/**
+	 * Notifies nearby surviving squadmates when a bot dies and immediately triggers squad role rebalance.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Squad")
+	void NotifySquadMemberDied(
+		AAIController* DeadController,
+		float AlertRadius,
+		TArray<AAIController*>& OutSurvivingAllies
+	);
+
+	/**
+	 * Dynamically assigns and returns this bot's tactical squad role (Suppressor vs FlankerLeft vs FlankerRight)
+	 * among nearby active combatants so teammates pin and pincer the player instead of clumping together.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Squad")
+	EGOAPSquadRole AssignAndGetSquadRole(
+		AAIController* AIController,
+		AActor* TargetActor,
+		FName ArchetypeName,
+		int32& OutFlankSign,
+		int32& OutActiveSquadSize
+	);
+
+	/**
+	 * Anti-overlap radio chatter throttle (per Jeff Orkin's F.E.A.R. dialogue manager):
+	 * enforces both per-bot and squad-wide cooldowns so bots never talk over each other simultaneously.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Squad")
+	bool CanEmitSquadCallout(
+		AAIController* AIController,
+		float BotCooldownSeconds,
+		float GlobalSquadCooldownSeconds
+	);
+
+	/**
+	 * Returns true if the bot's current cover position is compromised (enemy has clear unobstructed LOS
+	 * directly onto the bot or rushed inside PointBlankRadius), prompting immediate F.E.A.R. mid-plan relocation.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Combat")
+	bool IsCoverPositionCompromised(
+		AAIController* AIController,
+		AActor* ThreatActor,
+		float PointBlankRadius
+	) const;
+
+	/**
+	 * Checks whether the controlled pawn has an unobstructed firing lane to an arbitrary world location
+	 * (used for firing suppressive bursts at LastKnownEnemyLocation right after the player ducks behind cover).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Combat")
+	bool HasClearLineOfSightToLocation(
+		AAIController* AIController,
+		const FVector& TargetLocation
+	) const;
+
+	/**
+	 * Finds a short lateral combat-strafe NavMesh point (220-420 cm) that keeps clear LOS to TargetActor,
+	 * respects squadmate spacing, and prevents bots from standing like frozen turrets during firefights.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Combat")
+	bool FindTacticalStrafePosition(
+		AAIController* AIController,
+		AActor* TargetActor,
+		int32 PreferredSideSign,
+		float StrafeDistance,
+		FVector& OutStrafeLocation
+	) const;
+
+	/**
+	 * Ensures UAISenseConfig_Hearing is configured on AIController's AIPerceptionComponent so bots react
+	 * naturally to player gunfire and combat noise nearby.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Perception")
+	void EnsureHearingSenseConfigured(AAIController* AIController, float HearingRange = 2200.0f);
+
+	/**
+	 * Reports a combat gunshot/noise event to UE5's UAISense_Hearing system.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Perception")
+	static void EmitCombatNoise(AActor* NoiseMaker, float Loudness = 1.0f, float MaxRange = 2200.0f);
 
 private:
 	static bool DoesWorldStateMatchEntry(const TMap<FGameplayTag, bool>& WorldState, const FGameplayTag& Tag, bool ExpectedValue);

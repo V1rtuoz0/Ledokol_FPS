@@ -11,6 +11,7 @@
 #include "AIAgentPreset.generated.h"
 
 class AActor;
+class USoundBase;
 
 /**
  * Primary Data Asset defining an enemy archetype (UPDA_AIAgentPreset),
@@ -194,6 +195,82 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "0.1", ClampMax = "3.0"))
 	float AIDamageScale = 0.65f;
 
+	// =========================================================================
+	// F.E.A.R. Liveliness: Repositioning Fire, Combat Rhythm, Squad & Callouts
+	// =========================================================================
+
+	/** If true, this bot returns fire while executing combat Goto maneuvers (MoveToCover, KeepDistance, Flank, Search) whenever it has LOS. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness")
+	bool bCanFireWhileRepositioning = true;
+
+	/** Probability [0..1] to open a return-fire burst during each repositioning window when LOS is clear (1.0 at point-blank). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float RepositionFireChance = 0.80f;
+
+	/** Accuracy multiplier applied to HitProbability while firing on the move (0.65 = 65% of standing accuracy). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "0.1", ClampMax = "1.0"))
+	float RepositionAccuracyScale = 0.65f;
+
+	/** Minimum shots per tactical return-fire burst while repositioning. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "1", ClampMax = "15"))
+	int32 RepositionBurstMin = 2;
+
+	/** Maximum shots per tactical return-fire burst while repositioning. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "1", ClampMax = "20"))
+	int32 RepositionBurstMax = 4;
+
+	/** Pause (seconds) between consecutive moving bursts (bypassed at PointBlankRange for immediate defense). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "0.05", ClampMax = "3.0"))
+	float RepositionBurstCooldown = 0.65f;
+
+	/** Distance (cm) considered point-blank: bot immediately engages with zero pause and refuses to jog past silently. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "120.0", ClampMax = "800.0"))
+	float PointBlankRange = 360.0f;
+
+	/** Seconds after losing LOS during which Suppressors / gunners fire suppressive bursts at LastKnownEnemyLocation. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "0.0", ClampMax = "8.0"))
+	float SuppressLastKnownDuration = 2.6f;
+
+	/** Maximum consecutive stationary attack bursts before the bot tactically strafes or repositions (avoids static turret feel). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "1", ClampMax = "8"))
+	int32 MaxStationaryBurstsBeforeMove = 2;
+
+	/** If true, bot tracks a virtual magazine (still infinite reserve ammo) so it ducks to cover and reloads naturally in combat. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness")
+	bool bEnableCombatReloads = true;
+
+	/** Virtual magazine size before triggering a tactical reload (0 = auto-fallback default 16). Reserve ammo remains infinite. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "0", ClampMax = "200"))
+	int32 VirtualMagSize = 16;
+
+	/** Human-like target acquisition delay (seconds) on first contact before opening fire (0 = instant). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Liveliness", meta = (ClampMin = "0.0", ClampMax = "1.5"))
+	float InitialReactionDelay = 0.22f;
+
+	/** If true, this bot participates in the global F.E.A.R. Squad Coordinator (shared alerts, Suppressor/Flanker roles, anti-crowding). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Squad")
+	bool bEnableSquadCoordination = true;
+
+	/** If true, this bot emits F.E.A.R.-style tactical radio callouts when changing plans/roles ("Flanking!", "Reloading!", "Man down!"). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Squad")
+	bool bEnableTacticalCallouts = true;
+
+	/** If true, displays color-coded tactical radio callout subtitles on screen (helpful when custom voice WAVs are not yet assigned). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Squad")
+	bool bShowCalloutSubtitles = true;
+
+	/** Minimum seconds between consecutive callouts from this individual bot. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Squad", meta = (ClampMin = "0.5", ClampMax = "15.0"))
+	float CalloutCooldown = 3.5f;
+
+	/** Pitch multiplier applied when playing tactical voice/radio cues (gives each archetype a distinct vocal timbre). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Squad", meta = (ClampMin = "0.5", ClampMax = "1.6"))
+	float CalloutVoicePitch = 1.0f;
+
+	/** Optional voice/radio sound cues keyed by callout event ("Contact", "Flanking", "Suppressing", "TakingCover", "Flanked", "Reloading", "LostSight", "ManDown", "Retreating", "LowHealth", "PointBlank", "Strafing"). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics|Squad")
+	TMap<FName, TObjectPtr<USoundBase>> TacticalCalloutSounds;
+
 	/** Clamps any requested movement speed according to bCanRun and MaxAllowedMoveSpeed. */
 	UFUNCTION(BlueprintPure, Category = "GOAP|Movement")
 	float ClampPresetMoveSpeed(float DesiredSpeed) const;
@@ -201,6 +278,10 @@ public:
 	/** Resolves the hit-zone damage multiplier and human-readable zone name ("Head", "Body", "Limb", or custom bone) for BoneName. */
 	UFUNCTION(BlueprintPure, Category = "GOAP|HitZones")
 	float GetDamageMultiplierForBone(FName BoneName, FName& OutHitZoneName) const;
+
+	/** Returns optional designer-assigned SoundBase for CalloutKey (or nullptr if none assigned). */
+	UFUNCTION(BlueprintPure, Category = "GOAP|Tactics|Squad")
+	USoundBase* GetCalloutSound(FName CalloutKey) const;
 
 	/**
 	 * Rolls against this preset's distance-scaled HitProbability and computes an aim direction and spread cone.
@@ -216,5 +297,32 @@ public:
 		FVector& OutAimDirection,
 		float& OutSpreadAngleDeg,
 		float& OutEffectiveHitProbability
+	) const;
+
+	/**
+	 * Extended version of ComputeAIAimShot supporting moving-fire accuracy scaling (bIsMoving)
+	 * so bots firing while repositioning remain cinematic, responsive, and fair.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP|Combat|Accuracy")
+	bool ComputeAIAimShotEx(
+		const FVector& MuzzleLocation,
+		AActor* TargetActor,
+		bool bIsInCover,
+		bool bIsMoving,
+		FVector& OutAimDirection,
+		float& OutSpreadAngleDeg,
+		float& OutEffectiveHitProbability
+	) const;
+
+	/**
+	 * Computes a suppressive aim direction toward a world position (e.g. LastKnownEnemyLocation)
+	 * so bots can pin down corners/doorways right after the player breaks line of sight.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP|Combat|Accuracy")
+	void ComputeSuppressiveLocationShot(
+		const FVector& MuzzleLocation,
+		const FVector& TargetLocation,
+		FVector& OutAimDirection,
+		float& OutSpreadAngleDeg
 	) const;
 };

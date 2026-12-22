@@ -4,6 +4,8 @@
 #include "AIController.h"
 #include "BrainComponent.h"
 #include "Perception/AIPerceptionComponent.h"
+#include "Perception/AISense_Hearing.h"
+#include "Perception/AISenseConfig_Hearing.h"
 #include "NavigationSystem.h"
 #include "Engine/World.h"
 #include "Engine/LatentActionManager.h"
@@ -38,6 +40,119 @@ namespace
 
 		float GetFCost() const { return GCost + HCost; }
 	};
+
+	// =========================================================================
+	// Per-World F.E.A.R. Global Squad Coordinator State
+	// =========================================================================
+	struct FGOAPSquadMemberEntry
+	{
+		TWeakObjectPtr<AAIController> Controller;
+		FName ArchetypeName = NAME_None;
+		EGOAPSquadRole Role = EGOAPSquadRole::None;
+		int32 FlankSign = 0; // -1 = Left, +1 = Right, 0 = Unassigned
+		double LastCalloutTime = -100.0;
+	};
+
+	struct FGOAPWorldSquadState
+	{
+		TArray<FGOAPSquadMemberEntry> Members;
+		double LastGlobalCalloutTime = -100.0;
+	};
+
+	TMap<TWeakObjectPtr<UWorld>, FGOAPWorldSquadState>& GetWorldSquadRegistry()
+	{
+		static TMap<TWeakObjectPtr<UWorld>, FGOAPWorldSquadState> Registry;
+		return Registry;
+	}
+
+	FGOAPWorldSquadState* FindOrCreateSquadState(UWorld* World)
+	{
+		if (!IsValid(World))
+		{
+			return nullptr;
+		}
+
+		TMap<TWeakObjectPtr<UWorld>, FGOAPWorldSquadState>& Reg = GetWorldSquadRegistry();
+		// Prune stale worlds (e.g. closed PIE worlds)
+		for (auto It = Reg.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().IsValid())
+			{
+				It.RemoveCurrent();
+			}
+		}
+
+		FGOAPWorldSquadState& State = Reg.FindOrAdd(World);
+		State.Members.RemoveAll([](const FGOAPSquadMemberEntry& E)
+		{
+			if (!E.Controller.IsValid())
+			{
+				return true;
+			}
+			APawn* P = E.Controller->GetPawn();
+			return !IsValid(P);
+		});
+		return &State;
+	}
+
+	void GatherNearbyAllyLocations(AAIController* SelfController, float Radius, TArray<FVector>& OutAllyLocations)
+	{
+		OutAllyLocations.Reset();
+		if (!IsValid(SelfController))
+		{
+			return;
+		}
+		APawn* SelfPawn = SelfController->GetPawn();
+		UWorld* World = SelfController->GetWorld();
+		if (!IsValid(SelfPawn) || !IsValid(World))
+		{
+			return;
+		}
+		FGOAPWorldSquadState* State = FindOrCreateSquadState(World);
+		if (!State)
+		{
+			return;
+		}
+		const FVector SelfLoc = SelfPawn->GetActorLocation();
+		const float RadiusSq = FMath::Square(Radius);
+		for (const FGOAPSquadMemberEntry& E : State->Members)
+		{
+			AAIController* OtherCtrl = E.Controller.Get();
+			if (!IsValid(OtherCtrl) || OtherCtrl == SelfController)
+			{
+				continue;
+			}
+			if (APawn* OtherPawn = OtherCtrl->GetPawn())
+			{
+				const FVector OtherLoc = OtherPawn->GetActorLocation();
+				if (FVector::DistSquared2D(SelfLoc, OtherLoc) <= RadiusSq)
+				{
+					OutAllyLocations.Add(OtherLoc);
+				}
+			}
+		}
+	}
+
+	int32 GetAssignedSquadFlankSign(AAIController* SelfController)
+	{
+		if (!IsValid(SelfController))
+		{
+			return 0;
+		}
+		FGOAPWorldSquadState* State = FindOrCreateSquadState(SelfController->GetWorld());
+		if (!State)
+		{
+			return 0;
+		}
+		for (const FGOAPSquadMemberEntry& E : State->Members)
+		{
+			if (E.Controller.Get() == SelfController)
+			{
+				return E.FlankSign;
+			}
+		}
+		return 0;
+	}
 }
 
 UGOAPPlannerComponent::UGOAPPlannerComponent()
@@ -455,6 +570,13 @@ bool UGOAPPlannerComponent::ResolveActionDestination(
 		return FindSuppressAdvancePosition(AIController, TargetActor, LastKnownEnemyLocation, bHasLastKnownLocation, 360.0f, OutDestination);
 	}
 
+	// 2e. StrafeLocation: short lateral combat juke/reposition keeping LOS to prevent static turret feel
+	if (LocationKey == FName(TEXT("StrafeLocation")))
+	{
+		const int32 PrefSign = GetAssignedSquadFlankSign(AIController);
+		return FindTacticalStrafePosition(AIController, TargetActor, PrefSign, 300.0f, OutDestination);
+	}
+
 	// 3. LastKnownLocation: advance directly to where the enemy was last seen or heard
 	if (LocationKey == FName(TEXT("LastKnownLocation")))
 	{
@@ -573,6 +695,9 @@ bool UGOAPPlannerComponent::FindTacticalCoverPoint(
 	TraceParams.AddIgnoredActor(ControlledPawn);
 	TraceParams.AddIgnoredActor(ThreatActor);
 
+	TArray<FVector> AllyLocations;
+	GatherNearbyAllyLocations(AIController, 2000.0f, AllyLocations);
+
 	bool bFoundCover = false;
 	float BestScore = -FLT_MAX;
 	FVector BestLocation = FVector::ZeroVector;
@@ -612,9 +737,20 @@ bool UGOAPPlannerComponent::FindTacticalCoverPoint(
 				continue;
 			}
 
+			// Anti-crowding: penalize cover spots already occupied/crowded by squadmates
+			float AllyCrowdPenalty = 0.0f;
+			for (const FVector& AllyLoc : AllyLocations)
+			{
+				const float AllyDist = FVector::Dist2D(NavLoc, AllyLoc);
+				if (AllyDist < 190.0f)
+				{
+					AllyCrowdPenalty += (190.0f - AllyDist) * 4.5f;
+				}
+			}
+
 			const float DistFromPawn = FVector::Dist2D(PawnLoc, NavLoc);
-			// Prefer close cover that still keeps healthy separation from the threat
-			const float Score = (DistToThreat * 0.35f) - DistFromPawn;
+			// Prefer close cover that still keeps healthy separation from the threat and spreads the squad out
+			const float Score = (DistToThreat * 0.35f) - DistFromPawn - AllyCrowdPenalty;
 			if (Score > BestScore)
 			{
 				BestScore = Score;
@@ -717,6 +853,9 @@ bool UGOAPPlannerComponent::FindFlankPosition(
 	}
 
 	const float MaxRadius = FMath::Max(500.0f, SearchRadius);
+	const int32 SquadFlankSign = GetAssignedSquadFlankSign(AIController);
+	TArray<FVector> AllyLocations;
+	GatherNearbyAllyLocations(AIController, 2000.0f, AllyLocations);
 	bool bFoundLOSFlank = false;
 	float BestLOSScore = -FLT_MAX;
 	FVector BestLOSLoc = FVector::ZeroVector;
@@ -761,12 +900,23 @@ bool UGOAPPlannerComponent::FindFlankPosition(
 				continue;
 			}
 
-			// Reward lateral flanking movement (perpendicular to current sightline) and ideal rifle range (~700cm)
+			// Reward lateral flanking movement (perpendicular to current sightline), assigned squad side, and ideal rifle range (~700cm)
 			const FVector MoveDir = FVector(CandLoc.X - PawnLoc.X, CandLoc.Y - PawnLoc.Y, 0.0f).GetSafeNormal();
-			const float LateralBonus = FMath::Abs(FVector::DotProduct(MoveDir, RightDir)) * 350.0f;
+			const float SignedLateral = FVector::DotProduct(MoveDir, RightDir);
+			const float LateralBonus = FMath::Abs(SignedLateral) * 350.0f;
+			const float SquadSideBonus = (SquadFlankSign != 0) ? (SignedLateral * static_cast<float>(SquadFlankSign) * 260.0f) : 0.0f;
+			float AllyCrowdPenalty = 0.0f;
+			for (const FVector& AllyLoc : AllyLocations)
+			{
+				const float AllyDist = FVector::Dist2D(CandLoc, AllyLoc);
+				if (AllyDist < 200.0f)
+				{
+					AllyCrowdPenalty += (200.0f - AllyDist) * 3.5f;
+				}
+			}
 			const float RangePenalty = FMath::Abs(DistToTarget - 700.0f) * 0.5f;
 			const float TravelPenalty = MoveDist * 0.35f;
-			const float Score = LateralBonus - RangePenalty - TravelPenalty;
+			const float Score = LateralBonus + SquadSideBonus - RangePenalty - TravelPenalty - AllyCrowdPenalty;
 
 			if (Score > BestLOSScore)
 			{
@@ -967,6 +1117,9 @@ bool UGOAPPlannerComponent::FindFlankAdvancePosition(
 
 	const float MaxRadius = FMath::Max(600.0f, SearchRadius);
 	const float IdealShotgunRange = FMath::Clamp(PreferredMaxRange * 0.72f, 260.0f, 520.0f);
+	const int32 SquadFlankSign = GetAssignedSquadFlankSign(AIController);
+	TArray<FVector> AllyLocations;
+	GatherNearbyAllyLocations(AIController, 2000.0f, AllyLocations);
 
 	bool bFound = false;
 	float BestScore = -FLT_MAX;
@@ -1022,8 +1175,19 @@ bool UGOAPPlannerComponent::FindFlankAdvancePosition(
 				}
 				const float HeadOnChargePenalty = (StraightChargeAlignment > 0.85f && CurrentDist > 500.0f) ? 450.0f : 0.0f;
 
-				// Reward lateral flanking angles and closing toward shotgun range
-				const float SideArcBonus = (1.0f - FMath::Abs(InPlayerFrontCone)) * 420.0f + LateralFactor * 380.0f;
+				// Reward lateral flanking angles, squad pincer side assignment, and closing toward shotgun range
+				const float SignedLateral = FVector::DotProduct(MoveDir, RightDir);
+				const float SquadSideBonus = (SquadFlankSign != 0) ? (SignedLateral * static_cast<float>(SquadFlankSign) * 280.0f) : 0.0f;
+				float AllyCrowdPenalty = 0.0f;
+				for (const FVector& AllyLoc : AllyLocations)
+				{
+					const float AllyDist = FVector::Dist2D(CandLoc, AllyLoc);
+					if (AllyDist < 200.0f)
+					{
+						AllyCrowdPenalty += (200.0f - AllyDist) * 3.5f;
+					}
+				}
+				const float SideArcBonus = (1.0f - FMath::Abs(InPlayerFrontCone)) * 420.0f + LateralFactor * 380.0f + SquadSideBonus;
 				const float CloseGain = FMath::Clamp(CurrentDist - DistToTarget, -250.0f, 800.0f) * 0.75f;
 				const float IdealRangePenalty = FMath::Abs(DistToTarget - IdealShotgunRange) * 0.45f;
 
@@ -1044,7 +1208,7 @@ bool UGOAPPlannerComponent::FindFlankAdvancePosition(
 				}
 
 				const float TravelPenalty = MoveDist * 0.28f;
-				const float Score = SideArcBonus + CloseGain + SightBonus - IdealRangePenalty - FrontConePenalty - HeadOnChargePenalty - TravelPenalty;
+				const float Score = SideArcBonus + CloseGain + SightBonus - IdealRangePenalty - FrontConePenalty - HeadOnChargePenalty - TravelPenalty - AllyCrowdPenalty;
 
 				if (Score > BestScore)
 				{
@@ -1223,6 +1387,9 @@ void UGOAPPlannerComponent::ShutdownAndDestroyAIController(AAIController* AICont
 	{
 		return;
 	}
+
+	// Remove from global squad coordinator before teardown
+	UnregisterSquadMember(AIController);
 
 	if (UWorld* World = AIController->GetWorld())
 	{
@@ -1609,6 +1776,579 @@ void UGOAPPlannerComponent::StopActiveGameplayBehaviors(AActor* Avatar)
 	{
 		BehaviorSubsystem->StopBehavior(*Avatar, nullptr);
 	}
+}
+
+// =============================================================================
+// F.E.A.R. Global Squad Coordinator, Liveliness & Dynamic Awareness
+// =============================================================================
+
+void UGOAPPlannerComponent::RegisterSquadMember(AAIController* AIController, FName ArchetypeName)
+{
+	if (!IsValid(AIController))
+	{
+		return;
+	}
+
+	FGOAPWorldSquadState* State = FindOrCreateSquadState(AIController->GetWorld());
+	if (!State)
+	{
+		return;
+	}
+
+	for (FGOAPSquadMemberEntry& Entry : State->Members)
+	{
+		if (Entry.Controller.Get() == AIController)
+		{
+			if (!ArchetypeName.IsNone())
+			{
+				Entry.ArchetypeName = ArchetypeName;
+			}
+			return;
+		}
+	}
+
+	FGOAPSquadMemberEntry NewEntry;
+	NewEntry.Controller = AIController;
+	NewEntry.ArchetypeName = ArchetypeName;
+	State->Members.Add(NewEntry);
+}
+
+void UGOAPPlannerComponent::UnregisterSquadMember(AAIController* AIController)
+{
+	if (!IsValid(AIController))
+	{
+		return;
+	}
+
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(World))
+	{
+		return;
+	}
+
+	if (FGOAPWorldSquadState* State = GetWorldSquadRegistry().Find(World))
+	{
+		State->Members.RemoveAll([AIController](const FGOAPSquadMemberEntry& E)
+		{
+			return !E.Controller.IsValid() || E.Controller.Get() == AIController;
+		});
+	}
+}
+
+void UGOAPPlannerComponent::ReportEnemySpottedToSquad(
+	AAIController* Spotter,
+	AActor* TargetActor,
+	const FVector& EnemyLocation,
+	float AlertRadius,
+	TArray<AAIController*>& OutAlertedAllies)
+{
+	OutAlertedAllies.Reset();
+	if (!IsValid(Spotter) || !IsValid(TargetActor))
+	{
+		return;
+	}
+
+	APawn* SpotterPawn = Spotter->GetPawn();
+	UWorld* World = Spotter->GetWorld();
+	if (!IsValid(SpotterPawn) || !IsValid(World))
+	{
+		return;
+	}
+
+	FGOAPWorldSquadState* State = FindOrCreateSquadState(World);
+	if (!State)
+	{
+		return;
+	}
+
+	const FVector SpotterLoc = SpotterPawn->GetActorLocation();
+	const float MaxDistSq = FMath::Square(FMath::Max(300.0f, AlertRadius));
+
+	for (const FGOAPSquadMemberEntry& Entry : State->Members)
+	{
+		AAIController* AllyCtrl = Entry.Controller.Get();
+		if (!IsValid(AllyCtrl) || AllyCtrl == Spotter)
+		{
+			continue;
+		}
+
+		APawn* AllyPawn = AllyCtrl->GetPawn();
+		if (!IsValid(AllyPawn))
+		{
+			continue;
+		}
+
+		if (FVector::DistSquared2D(SpotterLoc, AllyPawn->GetActorLocation()) <= MaxDistSq)
+		{
+			OutAlertedAllies.Add(AllyCtrl);
+		}
+	}
+}
+
+void UGOAPPlannerComponent::NotifySquadMemberDied(
+	AAIController* DeadController,
+	float AlertRadius,
+	TArray<AAIController*>& OutSurvivingAllies)
+{
+	OutSurvivingAllies.Reset();
+	if (!IsValid(DeadController))
+	{
+		return;
+	}
+
+	UWorld* World = DeadController->GetWorld();
+	APawn* DeadPawn = DeadController->GetPawn();
+	const bool bHasDeadLoc = IsValid(DeadPawn);
+	const FVector DeadLoc = bHasDeadLoc ? DeadPawn->GetActorLocation() : FVector::ZeroVector;
+
+	UnregisterSquadMember(DeadController);
+
+	FGOAPWorldSquadState* State = FindOrCreateSquadState(World);
+	if (!State)
+	{
+		return;
+	}
+
+	const float MaxDistSq = FMath::Square(FMath::Max(300.0f, AlertRadius));
+	for (FGOAPSquadMemberEntry& Entry : State->Members)
+	{
+		AAIController* AllyCtrl = Entry.Controller.Get();
+		if (!IsValid(AllyCtrl))
+		{
+			continue;
+		}
+		// Reset role so surviving squad dynamically re-balances on next tick!
+		Entry.Role = EGOAPSquadRole::None;
+		Entry.FlankSign = 0;
+
+		if (APawn* AllyPawn = AllyCtrl->GetPawn())
+		{
+			if (!bHasDeadLoc || FVector::DistSquared2D(DeadLoc, AllyPawn->GetActorLocation()) <= MaxDistSq)
+			{
+				OutSurvivingAllies.Add(AllyCtrl);
+			}
+		}
+	}
+}
+
+EGOAPSquadRole UGOAPPlannerComponent::AssignAndGetSquadRole(
+	AAIController* AIController,
+	AActor* TargetActor,
+	FName ArchetypeName,
+	int32& OutFlankSign,
+	int32& OutActiveSquadSize)
+{
+	OutFlankSign = 0;
+	OutActiveSquadSize = 1;
+
+	if (!IsValid(AIController))
+	{
+		return EGOAPSquadRole::None;
+	}
+
+	RegisterSquadMember(AIController, ArchetypeName);
+
+	APawn* SelfPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	FGOAPWorldSquadState* State = FindOrCreateSquadState(World);
+	if (!IsValid(SelfPawn) || !State)
+	{
+		return EGOAPSquadRole::Assault;
+	}
+
+	// Cluster nearby living squadmates within 2000 cm into an active tactical squad
+	const FVector SelfLoc = SelfPawn->GetActorLocation();
+	const float ClusterRadiusSq = FMath::Square(2000.0f);
+	TArray<int32> SquadIndices;
+	for (int32 i = 0; i < State->Members.Num(); ++i)
+	{
+		AAIController* Ctrl = State->Members[i].Controller.Get();
+		APawn* P = IsValid(Ctrl) ? Ctrl->GetPawn() : nullptr;
+		if (IsValid(P) && FVector::DistSquared2D(SelfLoc, P->GetActorLocation()) <= ClusterRadiusSq)
+		{
+			SquadIndices.Add(i);
+		}
+	}
+
+	OutActiveSquadSize = FMath::Max(1, SquadIndices.Num());
+	if (SquadIndices.Num() <= 1)
+	{
+		for (FGOAPSquadMemberEntry& E : State->Members)
+		{
+			if (E.Controller.Get() == AIController)
+			{
+				const FString ArchStr = E.ArchetypeName.ToString().ToLower();
+				E.Role = ArchStr.Contains(TEXT("machine")) ? EGOAPSquadRole::Suppressor : EGOAPSquadRole::Assault;
+				E.FlankSign = (E.FlankSign != 0) ? E.FlankSign : (FMath::RandBool() ? 1 : -1);
+				OutFlankSign = E.FlankSign;
+				return E.Role;
+			}
+		}
+		return EGOAPSquadRole::Assault;
+	}
+
+	// Choose the best Suppressor in the cluster (prefer Machine_Gunner, else Rifleman, else closest to threat)
+	int32 BestSuppressorMemberIdx = INDEX_NONE;
+	float BestSuppressorScore = -FLT_MAX;
+	const FVector TargetLoc = IsValid(TargetActor) ? TargetActor->GetActorLocation() : SelfLoc;
+
+	for (int32 MemberIdx : SquadIndices)
+	{
+		const FGOAPSquadMemberEntry& E = State->Members[MemberIdx];
+		APawn* P = E.Controller->GetPawn();
+		const FString ArchLower = E.ArchetypeName.ToString().ToLower();
+		float Score = 0.0f;
+		if (ArchLower.Contains(TEXT("machine")))
+		{
+			Score += 1000.0f;
+		}
+		else if (ArchLower.Contains(TEXT("rifle")))
+		{
+			Score += 400.0f;
+		}
+		else if (ArchLower.Contains(TEXT("shotgun")))
+		{
+			Score -= 300.0f; // Shotgunners strongly prefer Flanking over Suppressing
+		}
+		if (IsValid(P))
+		{
+			Score -= FVector::Dist2D(P->GetActorLocation(), TargetLoc) * 0.15f;
+		}
+		if (Score > BestSuppressorScore)
+		{
+			BestSuppressorScore = Score;
+			BestSuppressorMemberIdx = MemberIdx;
+		}
+	}
+
+	// Assign roles across the cluster: 1 Suppressor + alternating FlankerLeft (-1) / FlankerRight (+1)
+	int32 NextFlankToggle = -1;
+	for (int32 MemberIdx : SquadIndices)
+	{
+		FGOAPSquadMemberEntry& E = State->Members[MemberIdx];
+		if (MemberIdx == BestSuppressorMemberIdx)
+		{
+			E.Role = EGOAPSquadRole::Suppressor;
+			E.FlankSign = 0;
+		}
+		else
+		{
+			E.FlankSign = NextFlankToggle;
+			E.Role = (NextFlankToggle < 0) ? EGOAPSquadRole::FlankerLeft : EGOAPSquadRole::FlankerRight;
+			NextFlankToggle = -NextFlankToggle;
+		}
+	}
+
+	for (const FGOAPSquadMemberEntry& E : State->Members)
+	{
+		if (E.Controller.Get() == AIController)
+		{
+			OutFlankSign = E.FlankSign;
+			return E.Role;
+		}
+	}
+
+	return EGOAPSquadRole::Assault;
+}
+
+bool UGOAPPlannerComponent::CanEmitSquadCallout(
+	AAIController* AIController,
+	float BotCooldownSeconds,
+	float GlobalSquadCooldownSeconds)
+{
+	if (!IsValid(AIController))
+	{
+		return false;
+	}
+
+	UWorld* World = AIController->GetWorld();
+	FGOAPWorldSquadState* State = FindOrCreateSquadState(World);
+	if (!IsValid(World) || !State)
+	{
+		return false;
+	}
+
+	const double Now = World->GetTimeSeconds();
+	const double GlobalCd = FMath::Max(0.25f, GlobalSquadCooldownSeconds);
+	if ((Now - State->LastGlobalCalloutTime) < GlobalCd)
+	{
+		return false;
+	}
+
+	FGOAPSquadMemberEntry* SelfEntry = nullptr;
+	for (FGOAPSquadMemberEntry& E : State->Members)
+	{
+		if (E.Controller.Get() == AIController)
+		{
+			SelfEntry = &E;
+			break;
+		}
+	}
+
+	if (!SelfEntry)
+	{
+		RegisterSquadMember(AIController, NAME_None);
+		SelfEntry = State->Members.Num() > 0 ? &State->Members.Last() : nullptr;
+	}
+
+	if (!SelfEntry)
+	{
+		return false;
+	}
+
+	const double BotCd = FMath::Max(0.5f, BotCooldownSeconds);
+	if ((Now - SelfEntry->LastCalloutTime) < BotCd)
+	{
+		return false;
+	}
+
+	SelfEntry->LastCalloutTime = Now;
+	State->LastGlobalCalloutTime = Now;
+	return true;
+}
+
+bool UGOAPPlannerComponent::IsCoverPositionCompromised(
+	AAIController* AIController,
+	AActor* ThreatActor,
+	float PointBlankRadius) const
+{
+	if (!IsValid(AIController) || !IsValid(ThreatActor))
+	{
+		return false;
+	}
+
+	APawn* ControlledPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(ControlledPawn) || !IsValid(World))
+	{
+		return false;
+	}
+
+	const FVector PawnLoc = ControlledPawn->GetActorLocation();
+	const FVector ThreatLoc = ThreatActor->GetActorLocation();
+	const float Dist2D = FVector::Dist2D(PawnLoc, ThreatLoc);
+	if (Dist2D <= FMath::Max(150.0f, PointBlankRadius))
+	{
+		return true; // Threat rushed straight into our cover
+	}
+
+	// Check crouch-height occlusion from Threat eye to our crouched body (Z + 45 cm):
+	// If the threat has a clear unobstructed line of sight to our cover body, our cover has been flanked!
+	const FVector ThreatEye = ThreatLoc + FVector(0.0f, 0.0f, 65.0f);
+	const FVector BotBody = PawnLoc + FVector(0.0f, 0.0f, 45.0f);
+
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(GOAPCoverCompromisedTrace), true);
+	Params.AddIgnoredActor(ThreatActor);
+
+	FHitResult Hit;
+	const bool bHit = World->LineTraceSingleByChannel(Hit, ThreatEye, BotBody, ECC_Visibility, Params);
+	if (!bHit)
+	{
+		return true;
+	}
+
+	return Hit.GetActor() == ControlledPawn;
+}
+
+bool UGOAPPlannerComponent::HasClearLineOfSightToLocation(
+	AAIController* AIController,
+	const FVector& TargetLocation) const
+{
+	if (!IsValid(AIController))
+	{
+		return false;
+	}
+
+	APawn* ControlledPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(ControlledPawn) || !IsValid(World))
+	{
+		return false;
+	}
+
+	const FVector Start = ControlledPawn->GetActorLocation() + FVector(0.0f, 0.0f, 60.0f);
+	const FVector End = TargetLocation + FVector(0.0f, 0.0f, 55.0f);
+
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(GOAPLocationLOSTrace), true);
+	Params.AddIgnoredActor(ControlledPawn);
+
+	FHitResult Hit;
+	const bool bHit = World->LineTraceSingleByChannel(Hit, Start, End, ECC_Visibility, Params);
+	if (!bHit)
+	{
+		return true;
+	}
+
+	// Consider unobstructed if trace gets within 85 cm of the corner/last-known spot
+	return FVector::DistSquared(Hit.ImpactPoint, End) <= FMath::Square(85.0f);
+}
+
+bool UGOAPPlannerComponent::FindTacticalStrafePosition(
+	AAIController* AIController,
+	AActor* TargetActor,
+	int32 PreferredSideSign,
+	float StrafeDistance,
+	FVector& OutStrafeLocation) const
+{
+	OutStrafeLocation = FVector::ZeroVector;
+	if (!IsValid(AIController) || !IsValid(TargetActor))
+	{
+		return false;
+	}
+
+	APawn* ControlledPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(ControlledPawn) || !IsValid(World))
+	{
+		return false;
+	}
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!IsValid(NavSys))
+	{
+		return false;
+	}
+
+	const FVector PawnLoc = ControlledPawn->GetActorLocation();
+	const FVector TargetLoc = TargetActor->GetActorLocation();
+	const FVector TargetEye = TargetLoc + FVector(0.0f, 0.0f, 50.0f);
+	const FVector ToTarget2D = FVector(TargetLoc.X - PawnLoc.X, TargetLoc.Y - PawnLoc.Y, 0.0f).GetSafeNormal();
+	if (ToTarget2D.IsNearlyZero())
+	{
+		return false;
+	}
+	const FVector RightDir = FVector(-ToTarget2D.Y, ToTarget2D.X, 0.0f);
+
+	const float PrimarySign = (PreferredSideSign != 0)
+		? static_cast<float>(FMath::Sign(PreferredSideSign))
+		: (FMath::RandBool() ? 1.0f : -1.0f);
+	const float Step = FMath::Clamp(StrafeDistance, 200.0f, 450.0f);
+
+	TArray<FVector> AllyLocations;
+	GatherNearbyAllyLocations(AIController, 1600.0f, AllyLocations);
+
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(GOAPStrafeTrace), true);
+	TraceParams.AddIgnoredActor(ControlledPawn);
+	TraceParams.AddIgnoredActor(TargetActor);
+
+	// Try lateral & diagonal strafe offsets: preferred side first, then opposite side
+	const FVector CandidateOffsets[6] = {
+		RightDir * (PrimarySign * Step),
+		RightDir * (PrimarySign * Step * 0.85f) - ToTarget2D * (Step * 0.35f),
+		RightDir * (PrimarySign * Step * 0.85f) + ToTarget2D * (Step * 0.25f),
+		RightDir * (-PrimarySign * Step),
+		RightDir * (-PrimarySign * Step * 0.85f) - ToTarget2D * (Step * 0.35f),
+		RightDir * (-PrimarySign * Step * 0.85f) + ToTarget2D * (Step * 0.25f),
+	};
+
+	bool bFound = false;
+	float BestScore = -FLT_MAX;
+	FVector BestLoc = FVector::ZeroVector;
+
+	for (int32 i = 0; i < 6; ++i)
+	{
+		FNavLocation NavPt;
+		if (!NavSys->ProjectPointToNavigation(PawnLoc + CandidateOffsets[i], NavPt, FVector(120.0f, 120.0f, 200.0f)))
+		{
+			continue;
+		}
+		const FVector Cand = NavPt.Location;
+		if (FVector::Dist2D(PawnLoc, Cand) < 150.0f)
+		{
+			continue;
+		}
+		const float DistToTarget = FVector::Dist2D(Cand, TargetLoc);
+		if (DistToTarget < 220.0f)
+		{
+			continue;
+		}
+
+		FHitResult Hit;
+		const bool bBlocked = World->LineTraceSingleByChannel(Hit, Cand + FVector(0.0f, 0.0f, 60.0f), TargetEye, ECC_Visibility, TraceParams);
+		float Score = bBlocked ? -150.0f : 350.0f;
+		Score -= static_cast<float>(i) * 35.0f;
+
+		for (const FVector& AllyLoc : AllyLocations)
+		{
+			const float AllyDist = FVector::Dist2D(Cand, AllyLoc);
+			if (AllyDist < 180.0f)
+			{
+				Score -= (180.0f - AllyDist) * 4.0f;
+			}
+		}
+
+		if (Score > BestScore)
+		{
+			BestScore = Score;
+			BestLoc = Cand;
+			bFound = true;
+		}
+	}
+
+	if (bFound)
+	{
+		OutStrafeLocation = BestLoc;
+		return true;
+	}
+	return false;
+}
+
+void UGOAPPlannerComponent::EnsureHearingSenseConfigured(AAIController* AIController, float HearingRange)
+{
+	if (!IsValid(AIController))
+	{
+		return;
+	}
+
+	UAIPerceptionComponent* Perception = AIController->FindComponentByClass<UAIPerceptionComponent>();
+	if (!IsValid(Perception))
+	{
+		return;
+	}
+
+	const FAISenseID HearingID = UAISense::GetSenseID<UAISense_Hearing>();
+	if (Perception->GetSenseConfig(HearingID) != nullptr)
+	{
+		return;
+	}
+
+	UAISenseConfig_Hearing* HearingCfg = NewObject<UAISenseConfig_Hearing>(Perception);
+	if (!IsValid(HearingCfg))
+	{
+		return;
+	}
+
+	HearingCfg->HearingRange = FMath::Max(600.0f, HearingRange);
+	HearingCfg->SetMaxAge(5.0f);
+	HearingCfg->DetectionByAffiliation.bDetectEnemies = true;
+	HearingCfg->DetectionByAffiliation.bDetectNeutrals = true;
+	HearingCfg->DetectionByAffiliation.bDetectFriendlies = true;
+
+	Perception->ConfigureSense(*HearingCfg);
+	Perception->RequestStimuliListenerUpdate();
+}
+
+void UGOAPPlannerComponent::EmitCombatNoise(AActor* NoiseMaker, float Loudness, float MaxRange)
+{
+	if (!IsValid(NoiseMaker))
+	{
+		return;
+	}
+
+	UWorld* World = NoiseMaker->GetWorld();
+	if (!IsValid(World))
+	{
+		return;
+	}
+
+	UAISense_Hearing::ReportNoiseEvent(
+		World,
+		NoiseMaker->GetActorLocation(),
+		FMath::Clamp(Loudness, 0.1f, 3.0f),
+		NoiseMaker,
+		FMath::Max(400.0f, MaxRange),
+		FName(TEXT("Gunshot"))
+	);
 }
 
 bool UGOAPPlannerComponent::BuildPlan(

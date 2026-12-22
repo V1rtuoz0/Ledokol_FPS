@@ -493,6 +493,17 @@ bool FGOAPTest_PresetCombatConfig::RunTest(const FString& Parameters)
 	Preset->MaxAllowedMoveSpeed = 580.0f;
 	TestEqual(TEXT("bCanRun=true allows 540 cm/s"), Preset->ClampPresetMoveSpeed(540.0f), 540.0f);
 
+	// Repositioning fire & moving accuracy scale checks
+	Preset->bCanFireWhileRepositioning = true;
+	Preset->HitProbability = 0.40f;
+	Preset->MinHitProbabilityAtMaxRange = 0.20f;
+	Preset->RepositionAccuracyScale = 0.50f;
+	FVector SupDir = FVector::ZeroVector;
+	float SupSpread = 0.0f;
+	Preset->ComputeSuppressiveLocationShot(FVector::ZeroVector, FVector(500.0f, 0.0f, 0.0f), SupDir, SupSpread);
+	TestTrue(TEXT("Suppressive shot direction is normalized"), SupDir.IsNormalized());
+	TestTrue(TEXT("Suppressive shot has wide suppressive spread"), SupSpread >= 2.8f);
+
 	return true;
 }
 
