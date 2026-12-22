@@ -437,6 +437,24 @@ bool UGOAPPlannerComponent::ResolveActionDestination(
 		return FindFlankPosition(AIController, TargetActor, LastKnownEnemyLocation, bHasLastKnownLocation, 1400.0f, OutDestination);
 	}
 
+	// 2b. RetreatLocation: increase distance away from ThreatActor while maintaining tactical awareness (Rifleman)
+	if (LocationKey == FName(TEXT("RetreatLocation")))
+	{
+		return FindRetreatPosition(AIController, TargetActor, 750.0f, 1500.0f, 1400.0f, OutDestination);
+	}
+
+	// 2c. FlankAdvanceLocation: close distance laterally while avoiding the player's direct forward cone (Shotgun_Rush)
+	if (LocationKey == FName(TEXT("FlankAdvanceLocation")))
+	{
+		return FindFlankAdvancePosition(AIController, TargetActor, LastKnownEnemyLocation, bHasLastKnownLocation, 520.0f, 1500.0f, OutDestination);
+	}
+
+	// 2d. AdvanceLocation: steadily march forward along a firing lane toward enemy / last known pos (Machine_Gunner)
+	if (LocationKey == FName(TEXT("AdvanceLocation")))
+	{
+		return FindSuppressAdvancePosition(AIController, TargetActor, LastKnownEnemyLocation, bHasLastKnownLocation, 360.0f, OutDestination);
+	}
+
 	// 3. LastKnownLocation: advance directly to where the enemy was last seen or heard
 	if (LocationKey == FName(TEXT("LastKnownLocation")))
 	{
@@ -776,6 +794,349 @@ bool UGOAPPlannerComponent::FindFlankPosition(
 	return false;
 }
 
+bool UGOAPPlannerComponent::FindRetreatPosition(
+	AAIController* AIController,
+	AActor* ThreatActor,
+	float PreferredMinRange,
+	float PreferredMaxRange,
+	float SearchRadius,
+	FVector& OutRetreatLocation) const
+{
+	OutRetreatLocation = FVector::ZeroVector;
+
+	if (!IsValid(AIController) || !IsValid(ThreatActor))
+	{
+		return false;
+	}
+
+	APawn* ControlledPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(ControlledPawn) || !IsValid(World))
+	{
+		return false;
+	}
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!IsValid(NavSys))
+	{
+		return false;
+	}
+
+	const FVector PawnLoc = ControlledPawn->GetActorLocation();
+	const FVector ThreatLoc = ThreatActor->GetActorLocation();
+	const FVector ThreatEye = ThreatLoc + FVector(0.0f, 0.0f, 65.0f);
+	const float CurrentDist = FVector::Dist2D(PawnLoc, ThreatLoc);
+	const float IdealDist = FMath::Clamp((PreferredMinRange + PreferredMaxRange) * 0.5f, 700.0f, 1600.0f);
+	const float MaxRadius = FMath::Max(600.0f, SearchRadius);
+
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(GOAPRetreatTrace), true);
+	TraceParams.AddIgnoredActor(ControlledPawn);
+	TraceParams.AddIgnoredActor(ThreatActor);
+
+	bool bFound = false;
+	float BestScore = -FLT_MAX;
+	FVector BestLoc = FVector::ZeroVector;
+
+	constexpr int32 NumRings = 4;
+	constexpr int32 NumAngles = 16;
+
+	for (int32 Ring = 1; Ring <= NumRings; ++Ring)
+	{
+		const float Dist = (MaxRadius * static_cast<float>(Ring)) / static_cast<float>(NumRings);
+		for (int32 AngleIdx = 0; AngleIdx < NumAngles; ++AngleIdx)
+		{
+			const float AngleRad = (2.0f * PI * static_cast<float>(AngleIdx)) / static_cast<float>(NumAngles);
+			const FVector Sample = PawnLoc + FVector(FMath::Cos(AngleRad) * Dist, FMath::Sin(AngleRad) * Dist, 0.0f);
+
+			FNavLocation NavPt;
+			if (!NavSys->ProjectPointToNavigation(Sample, NavPt, FVector(120.0f, 120.0f, 200.0f)))
+			{
+				continue;
+			}
+
+			const FVector CandLoc = NavPt.Location;
+			const float MoveDist = FVector::Dist2D(PawnLoc, CandLoc);
+			if (MoveDist < 220.0f)
+			{
+				continue;
+			}
+
+			const float DistToThreat = FVector::Dist2D(CandLoc, ThreatLoc);
+			if (DistToThreat <= CurrentDist + 140.0f)
+			{
+				continue; // Must actually increase separation from threat
+			}
+
+			// Reward getting back into preferred rifle distance band + slight cover bonus
+			const FVector CandEye = CandLoc + FVector(0.0f, 0.0f, 65.0f);
+			FHitResult Hit;
+			const bool bHasCoverOcclusion = World->LineTraceSingleByChannel(Hit, ThreatEye, CandEye, ECC_Visibility, TraceParams);
+
+			const float DistGain = (DistToThreat - CurrentDist) * 0.75f;
+			const float IdealPenalty = FMath::Abs(DistToThreat - IdealDist) * 0.45f;
+			const float CoverBonus = bHasCoverOcclusion ? 220.0f : 80.0f;
+			const float TravelPenalty = MoveDist * 0.25f;
+			const float Score = DistGain + CoverBonus - IdealPenalty - TravelPenalty;
+
+			if (Score > BestScore)
+			{
+				BestScore = Score;
+				BestLoc = CandLoc;
+				bFound = true;
+			}
+		}
+	}
+
+	if (bFound)
+	{
+		OutRetreatLocation = BestLoc;
+		return true;
+	}
+
+	// Fallback: push directly away from threat on NavMesh
+	const FVector AwayDir = FVector(PawnLoc.X - ThreatLoc.X, PawnLoc.Y - ThreatLoc.Y, 0.0f).GetSafeNormal();
+	if (!AwayDir.IsNearlyZero())
+	{
+		FNavLocation ProjectedAway;
+		if (NavSys->ProjectPointToNavigation(PawnLoc + AwayDir * 650.0f, ProjectedAway, FVector(250.0f, 250.0f, 250.0f)))
+		{
+			OutRetreatLocation = ProjectedAway.Location;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool UGOAPPlannerComponent::FindFlankAdvancePosition(
+	AAIController* AIController,
+	AActor* TargetActor,
+	const FVector& LastKnownLocation,
+	bool bHasLastKnownLocation,
+	float PreferredMaxRange,
+	float SearchRadius,
+	FVector& OutFlankLocation) const
+{
+	OutFlankLocation = FVector::ZeroVector;
+
+	if (!IsValid(AIController))
+	{
+		return false;
+	}
+
+	APawn* ControlledPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(ControlledPawn) || !IsValid(World))
+	{
+		return false;
+	}
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!IsValid(NavSys))
+	{
+		return false;
+	}
+
+	const bool bHaveLiveTarget = IsValid(TargetActor);
+	FVector TargetRefLoc = LastKnownLocation;
+	FVector TargetForward2D = FVector::ForwardVector;
+	if (bHaveLiveTarget)
+	{
+		TargetRefLoc = TargetActor->GetActorLocation();
+		TargetForward2D = TargetActor->GetActorForwardVector();
+		TargetForward2D.Z = 0.0f;
+		TargetForward2D = TargetForward2D.GetSafeNormal();
+	}
+	else if (!bHasLastKnownLocation)
+	{
+		return false;
+	}
+
+	const FVector PawnLoc = ControlledPawn->GetActorLocation();
+	const FVector TargetEye = TargetRefLoc + FVector(0.0f, 0.0f, 55.0f);
+	const float CurrentDist = FVector::Dist2D(PawnLoc, TargetRefLoc);
+	const FVector ToTarget2D = FVector(TargetRefLoc.X - PawnLoc.X, TargetRefLoc.Y - PawnLoc.Y, 0.0f).GetSafeNormal();
+	const FVector RightDir = FVector(-ToTarget2D.Y, ToTarget2D.X, 0.0f);
+
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(GOAPFlankAdvanceTrace), true);
+	TraceParams.AddIgnoredActor(ControlledPawn);
+	if (bHaveLiveTarget)
+	{
+		TraceParams.AddIgnoredActor(TargetActor);
+	}
+
+	const float MaxRadius = FMath::Max(600.0f, SearchRadius);
+	const float IdealShotgunRange = FMath::Clamp(PreferredMaxRange * 0.72f, 260.0f, 520.0f);
+
+	bool bFound = false;
+	float BestScore = -FLT_MAX;
+	FVector BestLoc = FVector::ZeroVector;
+
+	constexpr int32 NumRings = 4;
+	constexpr int32 NumAngles = 16;
+
+	// Sample around both the pawn AND around the target so the rusher finds off-axis side pockets
+	const FVector Anchors[2] = { PawnLoc, TargetRefLoc };
+	const float AnchorRadii[2] = { MaxRadius, FMath::Clamp(PreferredMaxRange * 1.15f, 450.0f, 900.0f) };
+
+	for (int32 AnchorIdx = 0; AnchorIdx < 2; ++AnchorIdx)
+	{
+		for (int32 Ring = 1; Ring <= NumRings; ++Ring)
+		{
+			const float Dist = (AnchorRadii[AnchorIdx] * static_cast<float>(Ring)) / static_cast<float>(NumRings);
+			for (int32 AngleIdx = 0; AngleIdx < NumAngles; ++AngleIdx)
+			{
+				const float AngleRad = (2.0f * PI * static_cast<float>(AngleIdx)) / static_cast<float>(NumAngles);
+				const FVector Sample = Anchors[AnchorIdx] + FVector(FMath::Cos(AngleRad) * Dist, FMath::Sin(AngleRad) * Dist, 0.0f);
+
+				FNavLocation NavPt;
+				if (!NavSys->ProjectPointToNavigation(Sample, NavPt, FVector(120.0f, 120.0f, 200.0f)))
+				{
+					continue;
+				}
+
+				const FVector CandLoc = NavPt.Location;
+				const float MoveDist = FVector::Dist2D(PawnLoc, CandLoc);
+				if (MoveDist < 200.0f || MoveDist > MaxRadius * 1.25f)
+				{
+					continue;
+				}
+
+				const float DistToTarget = FVector::Dist2D(CandLoc, TargetRefLoc);
+				if (DistToTarget < 180.0f)
+				{
+					continue;
+				}
+
+				// Strongly penalize head-on lane: points directly in front of the player's aim AND along the straight-in ray!
+				const FVector TargetToCand = FVector(CandLoc.X - TargetRefLoc.X, CandLoc.Y - TargetRefLoc.Y, 0.0f).GetSafeNormal();
+				const float InPlayerFrontCone = bHaveLiveTarget ? FVector::DotProduct(TargetForward2D, TargetToCand) : 0.0f;
+				const FVector MoveDir = FVector(CandLoc.X - PawnLoc.X, CandLoc.Y - PawnLoc.Y, 0.0f).GetSafeNormal();
+				const float StraightChargeAlignment = FMath::Max(0.0f, FVector::DotProduct(MoveDir, ToTarget2D));
+				const float LateralFactor = FMath::Abs(FVector::DotProduct(MoveDir, RightDir));
+
+				float FrontConePenalty = 0.0f;
+				if (InPlayerFrontCone > 0.65f)
+				{
+					FrontConePenalty = (InPlayerFrontCone - 0.65f) * 1400.0f;
+				}
+				const float HeadOnChargePenalty = (StraightChargeAlignment > 0.85f && CurrentDist > 500.0f) ? 450.0f : 0.0f;
+
+				// Reward lateral flanking angles and closing toward shotgun range
+				const float SideArcBonus = (1.0f - FMath::Abs(InPlayerFrontCone)) * 420.0f + LateralFactor * 380.0f;
+				const float CloseGain = FMath::Clamp(CurrentDist - DistToTarget, -250.0f, 800.0f) * 0.75f;
+				const float IdealRangePenalty = FMath::Abs(DistToTarget - IdealShotgunRange) * 0.45f;
+
+				const FVector CandEye = CandLoc + FVector(0.0f, 0.0f, 65.0f);
+				FHitResult Hit;
+				const bool bOccluded = World->LineTraceSingleByChannel(Hit, CandEye, TargetEye, ECC_Visibility, TraceParams);
+
+				// When already near shotgun range, prefer clear LOS to blast from the flank;
+				// when still far away (> 650cm), prefer occluded side-cover stepping stones!
+				float SightBonus = 0.0f;
+				if (DistToTarget <= PreferredMaxRange + 120.0f)
+				{
+					SightBonus = bOccluded ? -220.0f : 320.0f;
+				}
+				else
+				{
+					SightBonus = bOccluded ? 260.0f : 0.0f;
+				}
+
+				const float TravelPenalty = MoveDist * 0.28f;
+				const float Score = SideArcBonus + CloseGain + SightBonus - IdealRangePenalty - FrontConePenalty - HeadOnChargePenalty - TravelPenalty;
+
+				if (Score > BestScore)
+				{
+					BestScore = Score;
+					BestLoc = CandLoc;
+					bFound = true;
+				}
+			}
+		}
+	}
+
+	if (bFound)
+	{
+		OutFlankLocation = BestLoc;
+		return true;
+	}
+
+	return FindFlankPosition(AIController, TargetActor, LastKnownLocation, bHasLastKnownLocation, SearchRadius, OutFlankLocation);
+}
+
+bool UGOAPPlannerComponent::FindSuppressAdvancePosition(
+	AAIController* AIController,
+	AActor* TargetActor,
+	const FVector& LastKnownLocation,
+	bool bHasLastKnownLocation,
+	float StepDistance,
+	FVector& OutAdvanceLocation) const
+{
+	OutAdvanceLocation = FVector::ZeroVector;
+
+	if (!IsValid(AIController))
+	{
+		return false;
+	}
+
+	APawn* ControlledPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(ControlledPawn) || !IsValid(World))
+	{
+		return false;
+	}
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!IsValid(NavSys))
+	{
+		return false;
+	}
+
+	const bool bHaveLiveTarget = IsValid(TargetActor);
+	FVector TargetRefLoc = LastKnownLocation;
+	if (bHaveLiveTarget)
+	{
+		TargetRefLoc = TargetActor->GetActorLocation();
+	}
+	else if (!bHasLastKnownLocation)
+	{
+		return false;
+	}
+
+	const FVector PawnLoc = ControlledPawn->GetActorLocation();
+	const FVector ToTarget = FVector(TargetRefLoc.X - PawnLoc.X, TargetRefLoc.Y - PawnLoc.Y, 0.0f);
+	const float CurrentDist = ToTarget.Size();
+	const FVector ForwardDir = (CurrentDist > KINDA_SMALL_NUMBER) ? (ToTarget / CurrentDist) : ControlledPawn->GetActorForwardVector();
+	const FVector RightDir = FVector(-ForwardDir.Y, ForwardDir.X, 0.0f);
+
+	const float DesiredAdvance = FMath::Clamp(StepDistance, 220.0f, FMath::Max(220.0f, CurrentDist - 260.0f));
+	const float LateralOffsets[3] = { 0.0f, 160.0f, -160.0f };
+
+	for (float Lat : LateralOffsets)
+	{
+		const FVector Candidate = PawnLoc + ForwardDir * DesiredAdvance + RightDir * Lat;
+		FNavLocation Projected;
+		if (NavSys->ProjectPointToNavigation(Candidate, Projected, FVector(160.0f, 160.0f, 250.0f)))
+		{
+			if (FVector::Dist2D(PawnLoc, Projected.Location) >= 120.0f)
+			{
+				OutAdvanceLocation = Projected.Location;
+				return true;
+			}
+		}
+	}
+
+	FNavLocation ProjectedTarget;
+	if (NavSys->ProjectPointToNavigation(TargetRefLoc, ProjectedTarget, FVector(250.0f, 250.0f, 250.0f)))
+	{
+		OutAdvanceLocation = ProjectedTarget.Location;
+		return true;
+	}
+
+	return false;
+}
+
 bool UGOAPPlannerComponent::FireLineTraceShot(
 	AAIController* AIController,
 	AActor* TargetActor,
@@ -909,6 +1270,29 @@ bool UGOAPPlannerComponent::FindAndClaimNearestSmartObject(
 	FTransform& OutSlotTransform,
 	AActor*& OutSmartObjectOwner)
 {
+	return FindAndClaimBestSmartObject(
+		AIController,
+		SearchRadius,
+		ActivityRequirements,
+		nullptr,
+		nullptr,
+		0.0f,
+		OutClaimHandle,
+		OutSlotTransform,
+		OutSmartObjectOwner);
+}
+
+bool UGOAPPlannerComponent::FindAndClaimBestSmartObject(
+	AAIController* AIController,
+	float SearchRadius,
+	FGameplayTagQuery ActivityRequirements,
+	AActor* ExcludedSmartObjectOwner,
+	AActor* ThreatActor,
+	float MinPreferredDistFromThreat,
+	FSmartObjectClaimHandle& OutClaimHandle,
+	FTransform& OutSlotTransform,
+	AActor*& OutSmartObjectOwner)
+{
 	OutClaimHandle.Invalidate();
 	OutSlotTransform = FTransform::Identity;
 	OutSmartObjectOwner = nullptr;
@@ -954,13 +1338,16 @@ bool UGOAPPlannerComponent::FindAndClaimNearestSmartObject(
 		return false;
 	}
 
-	// Sort candidates by squared distance to the AI pawn so the nearest free Smart Object slot wins.
 	struct FCandidateSlot
 	{
 		FSmartObjectRequestResult Result;
 		FTransform SlotTransform;
-		double DistSq = DBL_MAX;
+		AActor* OwnerActor = nullptr;
+		double ScoreCost = DBL_MAX;
 	};
+
+	const bool bHasThreat = IsValid(ThreatActor);
+	const FVector ThreatLocation = bHasThreat ? ThreatActor->GetActorLocation() : FVector::ZeroVector;
 
 	TArray<FCandidateSlot> Candidates;
 	Candidates.Reserve(Results.Num());
@@ -979,14 +1366,35 @@ bool UGOAPPlannerComponent::FindAndClaimNearestSmartObject(
 		{
 			continue;
 		}
+		const USmartObjectComponent* Comp = SmartObjectSubsystem->GetSmartObjectComponentByRequestResult(Res);
+		AActor* OwnerActor = Comp ? Comp->GetOwner() : nullptr;
+
+		// Skip recently vacated Smart Object so bots actually relocate instead of gluing to the same cover
+		if (IsValid(ExcludedSmartObjectOwner) && OwnerActor == ExcludedSmartObjectOwner)
+		{
+			continue;
+		}
+
 		FTransform CleanXf = OptXf.GetValue();
 		CleanXf.SetScale3D(FVector::OneVector);
-		Candidates.Add({ Res, CleanXf, FVector::DistSquared(PawnLocation, CleanXf.GetLocation()) });
+
+		double Cost = FVector::Dist(PawnLocation, CleanXf.GetLocation());
+		if (bHasThreat && MinPreferredDistFromThreat > 0.0f)
+		{
+			const double DistToThreat = FVector::Dist2D(CleanXf.GetLocation(), ThreatLocation);
+			if (DistToThreat < MinPreferredDistFromThreat)
+			{
+				// Penalize cover slots that are closer than preferred engagement range
+				Cost += (MinPreferredDistFromThreat - DistToThreat) * 2.5;
+			}
+		}
+
+		Candidates.Add({ Res, CleanXf, OwnerActor, Cost });
 	}
 
 	Candidates.Sort([](const FCandidateSlot& A, const FCandidateSlot& B)
 	{
-		return A.DistSq < B.DistSq;
+		return A.ScoreCost < B.ScoreCost;
 	});
 
 	for (const FCandidateSlot& Cand : Candidates)
@@ -1000,8 +1408,7 @@ bool UGOAPPlannerComponent::FindAndClaimNearestSmartObject(
 		{
 			OutClaimHandle = ClaimHandle;
 			OutSlotTransform = Cand.SlotTransform;
-			const USmartObjectComponent* Comp = SmartObjectSubsystem->GetSmartObjectComponent(ClaimHandle);
-			OutSmartObjectOwner = Comp ? Comp->GetOwner() : nullptr;
+			OutSmartObjectOwner = Cand.OwnerActor;
 			return true;
 		}
 	}

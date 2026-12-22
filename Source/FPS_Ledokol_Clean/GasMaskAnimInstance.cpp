@@ -1,4 +1,5 @@
 #include "GasMaskAnimInstance.h"
+#include "Animation/AnimMontage.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Pawn.h"
@@ -34,6 +35,29 @@ bool UGasMaskAnimInstance::ReadPawnBoolProperty(const APawn* Pawn, FName Propert
 	return bDefaultValue;
 }
 
+bool UGasMaskAnimInstance::IsStationaryFullBodyMontage(const UAnimMontage* Montage)
+{
+	if (!Montage)
+	{
+		return false;
+	}
+
+	const FString Name = Montage->GetName();
+	// Walk/Run montages are locomotion-compatible and allowed while moving
+	if (Name.Contains(TEXT("Walk"), ESearchCase::IgnoreCase) ||
+		Name.Contains(TEXT("Run"), ESearchCase::IgnoreCase))
+	{
+		return false;
+	}
+
+	// Stationary Stand/Crouch/Cover/SmartObject full-body montages must NOT slide across the floor
+	return Name.Contains(TEXT("Stand"), ESearchCase::IgnoreCase) ||
+		Name.Contains(TEXT("Crouch"), ESearchCase::IgnoreCase) ||
+		Name.Contains(TEXT("Cover"), ESearchCase::IgnoreCase) ||
+		Name.Contains(TEXT("SO_"), ESearchCase::IgnoreCase) ||
+		Name.Contains(TEXT("Emerging"), ESearchCase::IgnoreCase);
+}
+
 void UGasMaskAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 {
 	Super::NativeUpdateAnimation(DeltaSeconds);
@@ -42,12 +66,13 @@ void UGasMaskAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 	{
 		Speed = OverrideSpeed;
 		Direction = FMath::Clamp(OverrideDirection, -180.0f, 180.0f);
-		bIsMoving = Speed > 10.0f;
+		bIsMoving = Speed > 5.0f;
 		bIsCrouching = bOverrideCrouching;
 		bIsAiming = bOverrideAiming;
 		bIsSprinting = (Speed > 475.0f) && !bIsCrouching;
 		bShouldTurnLeft = bOverrideTurnLeft && !bIsMoving;
 		bShouldTurnRight = bOverrideTurnRight && !bIsMoving;
+		bIsPlayingStationaryMontage = false;
 		return;
 	}
 
@@ -63,7 +88,7 @@ void UGasMaskAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 	FVector HorizontalVel = Pawn->GetVelocity();
 	HorizontalVel.Z = 0.0f;
 	Speed = HorizontalVel.Size();
-	bIsMoving = Speed > 10.0f;
+	bIsMoving = Speed > 5.0f;
 
 	const float ActorYaw = Pawn->GetActorRotation().Yaw;
 	if (Speed > 5.0f)
@@ -82,6 +107,21 @@ void UGasMaskAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 	const bool bCharCrouched = Character ? Character->bIsCrouched : false;
 	const bool bBPCrouching = ReadPawnBoolProperty(Pawn, TEXT("bIsCrouching"), false);
 	bIsCrouching = bCharCrouched || bBPCrouching;
+
+	// 2b. Prevent unnatural "sliding" during stationary Stand/Crouch/Cover full-body montages:
+	//     If the pawn begins translating horizontally (> 20 cm/s), cleanly blend out any stationary montage
+	//     so the 8-way locomotion BlendSpace drives the legs immediately.
+	UAnimMontage* ActiveMontage = GetCurrentActiveMontage();
+	const bool bStationaryMontage = IsStationaryFullBodyMontage(ActiveMontage);
+	if (bStationaryMontage && Speed > 20.0f && !bIsDead)
+	{
+		Montage_Stop(0.15f, ActiveMontage);
+		bIsPlayingStationaryMontage = false;
+	}
+	else
+	{
+		bIsPlayingStationaryMontage = bStationaryMontage;
+	}
 
 	// Explicit bIsAiming flag from BP_AICharacter; if absent, check AIController focus as fallback
 	if (FindFProperty<FBoolProperty>(Pawn->GetClass(), TEXT("bIsAiming")))

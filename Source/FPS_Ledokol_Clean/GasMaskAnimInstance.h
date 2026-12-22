@@ -6,6 +6,7 @@
 
 class ACharacter;
 class APawn;
+class UAnimMontage;
 
 /**
  * Native AnimInstance base class for ABP_GasMask.
@@ -49,6 +50,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GasMask|State")
 	bool bIsDead = false;
 
+	/** True when a stationary full-body montage (Stand/Crouch/SmartObject) is currently active. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GasMask|State")
+	bool bIsPlayingStationaryMontage = false;
+
 	/** Signed frame yaw delta while stationary (degrees). */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GasMask|TurnInPlace")
 	float YawDelta = 0.0f;
@@ -78,6 +83,7 @@ public:
 
 private:
 	static bool ReadPawnBoolProperty(const APawn* Pawn, FName PropertyName, bool bDefaultValue = false);
+	static bool IsStationaryFullBodyMontage(const UAnimMontage* Montage);
 
 	float PrevActorYaw = 0.0f;
 	bool bHasPrevYaw = false;

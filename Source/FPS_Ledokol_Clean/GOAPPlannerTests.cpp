@@ -4,6 +4,7 @@
 #include "CoreMinimal.h"
 #include "Misc/AutomationTest.h"
 #include "GOAPPlannerComponent.h"
+#include "AIAgentPreset.h"
 #include "GOAPAction.h"
 #include "GOAPGoal.h"
 #include "GameplayTagContainer.h"
@@ -449,6 +450,49 @@ bool FGOAPTest_EdgeCases::RunTest(const FString& Parameters)
 		Planner->ClaimSmartObjectOnActor(nullptr, nullptr, InvalidClaim, DummyXf));
 	TestFalse(TEXT("ReleaseSmartObjectClaim returns false for invalid handle"),
 		Planner->ReleaseSmartObjectClaim(nullptr, InvalidClaim));
+	return true;
+}
+
+// =============================================================================
+// Test 8: Preset Hit-Zone Multipliers, Movement Caps & Accuracy Rolls
+// =============================================================================
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FGOAPTest_PresetCombatConfig,
+	"FPS_Ledokol_Clean.GOAP.PresetCombatConfig_HitZonesSpeedAndAccuracy",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FGOAPTest_PresetCombatConfig::RunTest(const FString& Parameters)
+{
+	UAIAgentPreset* Preset = NewObject<UAIAgentPreset>(GetTransientPackage());
+	Preset->HeadDamageMultiplier = 2.0f;
+	Preset->BodyDamageMultiplier = 1.2f;
+	Preset->LimbDamageMultiplier = 0.85f;
+	Preset->CustomBoneDamageMultipliers.Add(FName(TEXT("Spine2")), 1.35f);
+
+	FName ZoneName = NAME_None;
+	TestEqual(TEXT("Head bone gets 2.0x"), Preset->GetDamageMultiplierForBone(FName(TEXT("Head")), ZoneName), 2.0f);
+	TestEqual(TEXT("Head zone label"), ZoneName, FName(TEXT("Head")));
+
+	TestEqual(TEXT("Neck bone gets 2.0x"), Preset->GetDamageMultiplierForBone(FName(TEXT("Neck")), ZoneName), 2.0f);
+	TestEqual(TEXT("Spine1 bone gets Body 1.2x"), Preset->GetDamageMultiplierForBone(FName(TEXT("Spine1")), ZoneName), 1.2f);
+	TestEqual(TEXT("Spine1 zone label"), ZoneName, FName(TEXT("Body")));
+
+	TestEqual(TEXT("Custom override Spine2 gets 1.35x"), Preset->GetDamageMultiplierForBone(FName(TEXT("Spine2")), ZoneName), 1.35f);
+
+	TestEqual(TEXT("LeftForeArm gets Limb 0.85x"), Preset->GetDamageMultiplierForBone(FName(TEXT("LeftForeArm")), ZoneName), 0.85f);
+	TestEqual(TEXT("LeftForeArm zone label"), ZoneName, FName(TEXT("Limb")));
+
+	TestEqual(TEXT("None bone falls back to 1.0x"), Preset->GetDamageMultiplierForBone(NAME_None, ZoneName), 1.0f);
+
+	// Machine_Gunner movement cap: bCanRun=false strictly prevents running
+	Preset->bCanRun = false;
+	Preset->MaxAllowedMoveSpeed = 180.0f;
+	TestTrue(TEXT("bCanRun=false caps speed to <= 180 cm/s"), Preset->ClampPresetMoveSpeed(600.0f) <= 180.0f);
+
+	Preset->bCanRun = true;
+	Preset->MaxAllowedMoveSpeed = 580.0f;
+	TestEqual(TEXT("bCanRun=true allows 540 cm/s"), Preset->ClampPresetMoveSpeed(540.0f), 540.0f);
+
 	return true;
 }
 

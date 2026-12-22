@@ -174,6 +174,48 @@ public:
 	) const;
 
 	/**
+	 * Finds a reachable NavMesh retreat position that increases distance from ThreatActor (used by Rifleman KeepDistance).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Combat")
+	bool FindRetreatPosition(
+		AAIController* AIController,
+		AActor* ThreatActor,
+		float PreferredMinRange,
+		float PreferredMaxRange,
+		float SearchRadius,
+		FVector& OutRetreatLocation
+	) const;
+
+	/**
+	 * Finds a reachable lateral flanking position that closes distance toward TargetActor while avoiding
+	 * the player's direct forward engagement cone (used by Shotgun_Rush FlankAdvance).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Combat")
+	bool FindFlankAdvancePosition(
+		AAIController* AIController,
+		AActor* TargetActor,
+		const FVector& LastKnownLocation,
+		bool bHasLastKnownLocation,
+		float PreferredMaxRange,
+		float SearchRadius,
+		FVector& OutFlankLocation
+	) const;
+
+	/**
+	 * Finds a steady forward advancing position with a clear firing lane toward TargetActor
+	 * (used by Machine_Gunner SuppressAdvance).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Combat")
+	bool FindSuppressAdvancePosition(
+		AAIController* AIController,
+		AActor* TargetActor,
+		const FVector& LastKnownLocation,
+		bool bHasLastKnownLocation,
+		float StepDistance,
+		FVector& OutAdvanceLocation
+	) const;
+
+	/**
 	 * Fires a single line-trace shot from the AI pawn toward TargetActor with random angular cone spread
 	 * (allowing realistic misses). Applies damage via UGameplayStatics::ApplyDamage ONLY when the trace
 	 * actually hits an actor (reusing the character's existing EventAnyDamage logic).
@@ -208,6 +250,24 @@ public:
 		AAIController* AIController,
 		float SearchRadius,
 		FGameplayTagQuery ActivityRequirements,
+		FSmartObjectClaimHandle& OutClaimHandle,
+		FTransform& OutSlotTransform,
+		AActor*& OutSmartObjectOwner
+	);
+
+	/**
+	 * Queries USmartObjectSubsystem for the best free Smart Object slot while avoiding ExcludedSmartObjectOwner
+	 * (prevents bots from immediately re-sticking to the same cover after finishing a low-cover cycle)
+	 * and optionally preferring cover at least MinPreferredDistFromThreat away from ThreatActor.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP AI|SmartObject")
+	bool FindAndClaimBestSmartObject(
+		AAIController* AIController,
+		float SearchRadius,
+		FGameplayTagQuery ActivityRequirements,
+		AActor* ExcludedSmartObjectOwner,
+		AActor* ThreatActor,
+		float MinPreferredDistFromThreat,
 		FSmartObjectClaimHandle& OutClaimHandle,
 		FTransform& OutSlotTransform,
 		AActor*& OutSmartObjectOwner

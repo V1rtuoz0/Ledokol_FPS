@@ -10,6 +10,8 @@
 #include "GOAPAction.h"
 #include "AIAgentPreset.generated.h"
 
+class AActor;
+
 /**
  * Primary Data Asset defining an enemy archetype (UPDA_AIAgentPreset),
  * e.g. Rifleman, Shotgunner, Heavy Gunner.
@@ -75,4 +77,144 @@ public:
 	/** Minimum seconds between consecutive hit-reaction montages. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Health", meta = (ClampMin = "0.0"))
 	float HitReactCooldown = 0.45f;
+
+	// =========================================================================
+	// Movement & Archetype Locomotion Limits
+	// =========================================================================
+
+	/** If false (e.g. Machine_Gunner), this bot cannot run/sprint and stays strictly at walk speed. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Movement")
+	bool bCanRun = true;
+
+	/** Movement speed while patrolling (cm/s). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Movement", meta = (ClampMin = "80.0", ClampMax = "650.0"))
+	float PatrolSpeed = 200.0f;
+
+	/** Movement speed during combat repositioning, searching, flanking, or advancing (cm/s). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Movement", meta = (ClampMin = "80.0", ClampMax = "650.0"))
+	float CombatMoveSpeed = 400.0f;
+
+	/** Movement speed when rushing to cover or retreating to distance (cm/s). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Movement", meta = (ClampMin = "80.0", ClampMax = "650.0"))
+	float CoverRunSpeed = 540.0f;
+
+	/** Hard upper speed cap enforced on CharacterMovement (e.g. 180 cm/s for Machine_Gunner). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Movement", meta = (ClampMin = "80.0", ClampMax = "700.0"))
+	float MaxAllowedMoveSpeed = 600.0f;
+
+	// =========================================================================
+	// Archetype Combat Tactics & Range Bands
+	// =========================================================================
+
+	/** Minimum preferred combat distance (cm). Closer than this sets World.TooCloseToEnemy = true. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics", meta = (ClampMin = "0.0"))
+	float PreferredMinRange = 450.0f;
+
+	/** Maximum preferred combat distance (cm). Inside [PreferredMinRange, PreferredMaxRange] sets World.InPreferredRange = true. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics", meta = (ClampMin = "100.0"))
+	float PreferredMaxRange = 1600.0f;
+
+	/** Probability [0..1] that this bot seeks cover during tactical updates (Rifleman=1.0, Machine_Gunner=0.15). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float CoverPreferenceChance = 1.0f;
+
+	/** If true (Shotgun_Rush), taking damage from beyond LongRangeDamageThreshold triggers immediate cover-seeking. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics")
+	bool bSeekCoverOnLongRangeDamage = false;
+
+	/** Distance (cm) beyond which incoming damage triggers tactical cover-seeking when bSeekCoverOnLongRangeDamage is enabled. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics", meta = (ClampMin = "200.0"))
+	float LongRangeDamageThreshold = 750.0f;
+
+	/** If true (Shotgun_Rush), flanking avoids the player's direct forward line of sight and closes via side arcs. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics")
+	bool bPreferFlankOverDirectApproach = false;
+
+	/** If true (Machine_Gunner), the bot can fire suppressive bursts while walking forward. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Tactics")
+	bool bAllowAdvancingFire = false;
+
+	// =========================================================================
+	// Hit-Zone Damage Multipliers (Head / Body / Limbs + Bone Overrides)
+	// =========================================================================
+
+	/** Damage multiplier when shot in the Head or Neck (e.g. 2.0x). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|HitZones", meta = (ClampMin = "0.1", ClampMax = "10.0"))
+	float HeadDamageMultiplier = 2.0f;
+
+	/** Damage multiplier when shot in the Torso / Spine / Hips / Shoulders (e.g. 1.2x). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|HitZones", meta = (ClampMin = "0.1", ClampMax = "10.0"))
+	float BodyDamageMultiplier = 1.2f;
+
+	/** Damage multiplier when shot in Arms, Hands, Legs, or Feet (e.g. 0.85x). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|HitZones", meta = (ClampMin = "0.1", ClampMax = "10.0"))
+	float LimbDamageMultiplier = 0.85f;
+
+	/** Optional exact per-bone damage multiplier overrides (takes precedence over Head/Body/Limb categories). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|HitZones")
+	TMap<FName, float> CustomBoneDamageMultipliers;
+
+	// =========================================================================
+	// Bot Hit Probability (Accuracy) & Combat Fairness
+	// =========================================================================
+
+	/** Base probability [0..1] that each bot shot aims on-target at close/optimal range (e.g. 0.30 = 30%). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float HitProbability = 0.32f;
+
+	/** Floor hit probability [0..1] reached at AccuracyFalloffDistance. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float MinHitProbabilityAtMaxRange = 0.12f;
+
+	/** Distance (cm) over which HitProbability linearly falls off to MinHitProbabilityAtMaxRange. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "200.0"))
+	float AccuracyFalloffDistance = 2200.0f;
+
+	/** Accuracy bonus added to effective hit probability when firing steadily from cover. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "0.0", ClampMax = "0.5"))
+	float CoveredAccuracyBonus = 0.08f;
+
+	/** On-target spread cone half-angle (degrees) when standing and a shot rolls a hit. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "0.0", ClampMax = "25.0"))
+	float AISpreadAngleStanding = 2.4f;
+
+	/** On-target spread cone half-angle (degrees) when firing from cover and a shot rolls a hit. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "0.0", ClampMax = "25.0"))
+	float AISpreadAngleCovered = 1.4f;
+
+	/** Minimum deliberate miss offset angle (degrees) outside target silhouette when a shot rolls a miss. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "2.0", ClampMax = "45.0"))
+	float MissMinAngleDeg = 8.5f;
+
+	/** Maximum deliberate miss offset angle (degrees) when a shot rolls a miss. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "4.0", ClampMax = "60.0"))
+	float MissMaxAngleDeg = 16.0f;
+
+	/** Damage multiplier applied to weapon BaseDamage when fired by this AI archetype against the player. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Combat|Accuracy", meta = (ClampMin = "0.1", ClampMax = "3.0"))
+	float AIDamageScale = 0.65f;
+
+	/** Clamps any requested movement speed according to bCanRun and MaxAllowedMoveSpeed. */
+	UFUNCTION(BlueprintPure, Category = "GOAP|Movement")
+	float ClampPresetMoveSpeed(float DesiredSpeed) const;
+
+	/** Resolves the hit-zone damage multiplier and human-readable zone name ("Head", "Body", "Limb", or custom bone) for BoneName. */
+	UFUNCTION(BlueprintPure, Category = "GOAP|HitZones")
+	float GetDamageMultiplierForBone(FName BoneName, FName& OutHitZoneName) const;
+
+	/**
+	 * Rolls against this preset's distance-scaled HitProbability and computes an aim direction and spread cone.
+	 * On a hit roll, aims directly at the target within AISpreadAngle; on a miss roll, deliberately offsets
+	 * outside the target's angular silhouette (even in confined spaces) so bullets & tracers whiz past naturally.
+	 * Returns true if the shot rolled an on-target aim, false if it rolled an intentional miss.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP|Combat|Accuracy")
+	bool ComputeAIAimShot(
+		const FVector& MuzzleLocation,
+		AActor* TargetActor,
+		bool bIsInCover,
+		FVector& OutAimDirection,
+		float& OutSpreadAngleDeg,
+		float& OutEffectiveHitProbability
+	) const;
 };
