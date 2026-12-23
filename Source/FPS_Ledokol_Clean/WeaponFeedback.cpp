@@ -163,10 +163,10 @@ void UWeaponFeedbackComponent::Play(UWeaponFeedbackProfile* P,EWeaponCue Cue)
     const FVector Port=Gun->DoesSocketExist(P->Ejection)?Gun->GetSocketLocation(P->Ejection):Tip-Gun->GetForwardVector()*12;
     const auto Aim=GetOwner()->GetOwner()?GetOwner()->GetOwner()->GetActorRotation():Gun->GetComponentRotation();
     if (!PlayParticles(GetWorld(), P->FlashFX, Tip, Aim.Vector()))
-        Sprite(P,P->Flash,Tip,FVector::ZeroVector,.075f,P->FlashSize,0,2,2);
+        Sprite(P->Quad,P->Flash,Tip,FVector::ZeroVector,.075f,P->FlashSize,0,2,2);
     if (!PlayParticles(GetWorld(), P->SmokeFX, Tip, FVector::UpVector))
-        Sprite(P,P->Smoke,Tip,FVector(0,0,17)+Aim.Vector()*16,1,7,21,5,5);
-    Sprite(P,P->Shell,Port,Aim.RotateVector(FVector(-40,210,130)),1.6f,P->ShellSize,0,8,4,980,true);
+        Sprite(P->Quad,P->Smoke,Tip,FVector(0,0,17)+Aim.Vector()*16,1,7,21,5,5);
+    Sprite(P->Quad,P->Shell,Port,Aim.RotateVector(FVector(-40,210,130)),1.6f,P->ShellSize,0,8,4,980,true);
     // Keep the muzzle particles and casing independent of the optional local light.
     const float Scale = AI ? 1.f : FMath::Clamp(CVarPlayerMuzzleLightScale.GetValueOnGameThread(), 0.f, 1.f);
     const float Lumens = P->LightLumens * Scale;
@@ -204,21 +204,21 @@ void UWeaponFeedbackComponent::Burst(UWeaponFeedbackProfile* P,const FVector& Po
 {
     if(bMetal && !PlayParticles(GetWorld(), P->SparksFX, Position, Normal))
         for(int i=0;i<4;i++)
-            Sprite(P,P->Sparks,Position,FMath::VRandCone(Normal,1.3f)*FMath::FRandRange(70.f,240.f),.14f,5,0,4,2,460);
+            Sprite(P->Quad,P->Sparks,Position,FMath::VRandCone(Normal,1.3f)*FMath::FRandRange(70.f,240.f),.14f,5,0,4,2,460);
     if (!PlayParticles(GetWorld(), P->DustFX, Position, Normal))
-        Sprite(P,P->Smoke,Position,Normal*23,.45f,5,13,5,5);
+        Sprite(P->Quad,P->Smoke,Position,Normal*23,.45f,5,13,5,5);
 }
 
-void UWeaponFeedbackComponent::Sprite(UWeaponFeedbackProfile* P,UMaterialInterface* Material,FVector Position,
+void UWeaponFeedbackComponent::Sprite(UStaticMesh* Quad,UMaterialInterface* Material,FVector Position,
     FVector Velocity,float Life,float Size,float Growth,int Columns,int Rows,float Gravity,bool bShell)
 {
-    if (!P->Quad || !Material || Sprites.Num()>=48) return;
+    if (!Quad || !Material || Sprites.Num()>=48) return;
     auto* Mesh=NewObject<UStaticMeshComponent>(GetOwner());
     Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     Mesh->SetCanEverAffectNavigation(false);
     Mesh->SetCastShadow(false);
     Mesh->SetReceivesDecals(false);
-    Mesh->SetStaticMesh(P->Quad);
+    Mesh->SetStaticMesh(Quad);
     Mesh->SetWorldLocation(Position);
     Mesh->SetWorldScale3D(FVector(Size/100));
     auto* MID=Mesh->CreateDynamicMaterialInstance(0,Material);
@@ -272,8 +272,19 @@ void UWeaponFeedbackComponent::TickComponent(float Delta,ELevelTick Type,FActorC
             }
         }
         Mesh->SetWorldLocation(End);
-        if(Camera) Mesh->SetWorldRotation(FRotationMatrix::MakeFromZ(Camera->GetCameraLocation()-End).Rotator());
+        if(Camera)
+        {
+            const auto Facing = FRotationMatrix::MakeFromZ(Camera->GetCameraLocation()-End);
+            if (S.bBlood)
+                Mesh->SetWorldRotation(Facing.ToQuat() * FQuat(FVector::UpVector, FMath::DegreesToRadians(S.SpinDegrees)));
+            else Mesh->SetWorldRotation(Facing.Rotator());
+        }
         Mesh->SetWorldScale3D(FVector((S.Size+T*S.Growth)/100));
+        if (S.bBlood)
+        {
+            MID->SetScalarParameterValue("Fade", FMath::Min(1.f, (1.f-T)*1.6f));
+            continue;
+        }
         const int Frames=S.Columns*S.Rows;
         const int Frame=S.bShell?(S.Gravity>0?int(S.Age*ShellFPS)%Frames:0):FMath::Min(Frames-1,int(T*Frames));
         MID->SetVectorParameterValue("Offset",FLinearColor(float(Frame%S.Columns)/S.Columns,float(Frame/S.Columns)/S.Rows,0));

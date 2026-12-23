@@ -68,7 +68,21 @@ void UArktikaPauseSubsystem::CheckDeath(UWorld* World, ELevelTick, float)
     if (World != GetWorld() || !IsValid(PauseInput) || World->bIsTearingDown) return;
     auto* PC = Cast<APlayerController>(PauseInput->GetOwner());
     APawn* Pawn = IsValid(PC) ? PC->GetPawn() : nullptr;
-    if (!IsPlayerDead(Pawn)) return;
+    if (!IsPlayerDead(Pawn))
+    {
+        DeathObservedAt = -1.0;
+        return;
+    }
+
+    // BP_PlayerCharacter drives the fall. Never strand a player if the timeline is interrupted.
+    const auto* Finished = FindFProperty<FBoolProperty>(Pawn->GetClass(), TEXT("DeathFallFinished"));
+    if (Finished && !Finished->GetPropertyValue_InContainer(Pawn))
+    {
+        const double Now = FPlatformTime::Seconds();
+        if (DeathObservedAt < 0.0) DeathObservedAt = Now;
+        if (Now - DeathObservedAt < 3.0) return;
+        UE_LOG(LogTemp, Warning, TEXT("Arktika: death fall timed out, opening the death screen."));
+    }
 
     // Death is terminal until map travel, even when the player opens the main menu.
     FWorldDelegates::OnWorldTickEnd.Remove(DeathCheck);

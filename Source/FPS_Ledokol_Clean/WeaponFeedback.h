@@ -97,8 +97,10 @@ private:
         float Age, Life, Size, Growth, Gravity;
         int Columns, Rows;
         bool bShell;
+        float SpinDegrees = 0.f;
+        bool bBlood = false;
     };
-    void Sprite(UWeaponFeedbackProfile* Profile, UMaterialInterface* Material, FVector Position, FVector Velocity,
+    void Sprite(UStaticMesh* Quad, UMaterialInterface* Material, FVector Position, FVector Velocity,
         float Life, float Size, float Growth, int Columns, int Rows, float Gravity=0, bool bShell=false);
     TArray<FSprite> Sprites;
     TWeakObjectPtr<UAudioComponent> Action;
@@ -113,5 +115,8 @@ private:
     int32 ImpactCount = 0;
     float ShellFPS = 42;
     friend class UWeaponFeedbackLibrary;
+    friend class UArktikaDamageFeedback;
+    friend class FBotImpactTest;
+    uint64 BloodFrame = MAX_uint64;
     bool bClicked = false;
 };
