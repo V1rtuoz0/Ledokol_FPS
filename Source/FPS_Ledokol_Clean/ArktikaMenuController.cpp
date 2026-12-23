@@ -1,4 +1,5 @@
 #include "ArktikaMenuController.h"
+#include "ArktikaCheckpoint.h"
 #include "ArktikaVolumeSubsystem.h"
 #include "MainMenuButton.h"
 #include "Blueprint/UserWidget.h"
@@ -22,36 +23,7 @@
 
 #define LOCTEXT_NAMESPACE "ArktikaMenu"
 
-namespace
-{
-    // GI_Arktika owns the Blueprint-only checkpoint and ST_CheckpointData.
-    bool HasCheckpoint(UGameInstance* GI)
-    {
-        const auto* Flag = FindFProperty<FBoolProperty>(GI->GetClass(), TEXT("HasCheckpoint"));
-        return Flag && Flag->GetPropertyValue_InContainer(GI);
-    }
-
-    FString CheckpointMap(UGameInstance* GI)
-    {
-        if (!HasCheckpoint(GI)) return {};
-        const auto* Data = FindFProperty<FStructProperty>(GI->GetClass(), TEXT("CheckpointData"));
-        if (!Data) return {};
-        const void* Value = Data->ContainerPtrToValuePtr<void>(GI);
-        for (TFieldIterator<FProperty> It(Data->Struct); It; ++It)
-        {
-            // Blueprint struct members have a generated numeric and GUID suffix.
-            if (It->GetName() != TEXT("LevelName") && !It->GetName().StartsWith(TEXT("LevelName_"))) continue;
-            FString Level;
-            if (auto* Name = CastField<FNameProperty>(*It)) Level = Name->GetPropertyValue_InContainer(Value).ToString();
-            if (auto* Str = CastField<FStrProperty>(*It)) Level = Str->GetPropertyValue_InContainer(Value);
-            if (Level.IsEmpty()) return {};
-            const FString Map = TEXT("/Game/Root/Levels/") + FPackageName::GetShortName(Level);
-            if (!Map.Contains(TEXT("MainMenu")) && FPackageName::DoesPackageExist(Map)) return Map;
-        }
-        return {};
-    }
-}
-
+using ArktikaCheckpoint::CheckpointMap;
 UMainMenuButton* AArktikaMenuController::Row(FName Name) const
 {
     return Cast<UMainMenuButton>(MainMenu->GetWidgetFromName(Name));
@@ -159,7 +131,7 @@ void AArktikaMenuController::ContinueGame()
 
 void AArktikaMenuController::NewGame()
 {
-    if (!HasCheckpoint(GetGameInstance()))
+    if (!ArktikaCheckpoint::HasCheckpoint(GetGameInstance()))
     {
         StartFresh();
         return;
@@ -181,10 +153,8 @@ void AArktikaMenuController::Travel(bool bResume)
     if (bTravelling) return;
     auto* GI = GetGameInstance();
     const FString Map = bResume ? CheckpointMap(GI) : FString(TEXT("/Game/Root/Levels/L_MedOtsek_new"));
-    auto* Restore = FindFProperty<FBoolProperty>(GI->GetClass(), TEXT("LoadFromCheckpoint"));
-    auto* Clear = GI->FindFunction(TEXT("ClearCheckpoint"));
-    if (Map.IsEmpty() || !FPackageName::DoesPackageExist(Map) || !Restore ||
-        (!bResume && (!Clear || Clear->NumParms != 0)))
+    using ArktikaCheckpoint::ETravel;
+    if (!ArktikaCheckpoint::Prepare(GI, Map, bResume ? ETravel::Restore : ETravel::Restart))
     {
         OpenPanel(bResume ? "ContinueButton" : "NewGameButton", LOCTEXT("Unavailable", "Не удалось открыть уровень."));
         auto* Cancel = AddChoice(LOCTEXT("Back", "НАЗАД"));
@@ -194,8 +164,6 @@ void AArktikaMenuController::Travel(bool bResume)
         return;
     }
     bTravelling = true;
-    if (!bResume) GI->ProcessEvent(Clear, nullptr);
-    Restore->SetPropertyValue_InContainer(GI, bResume);
     SetInputMode(FInputModeGameOnly());
     SetShowMouseCursor(false);
     UGameplayStatics::OpenLevel(this, FName(*Map));
