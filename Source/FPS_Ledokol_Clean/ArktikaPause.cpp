@@ -2,14 +2,7 @@
 #include "ArktikaCheckpoint.h"
 #include "ArktikaMenuController.h"
 #include "MainMenuButton.h"
-#include "Blueprint/WidgetTree.h"
-#include "Components/BackgroundBlur.h"
-#include "Components/Border.h"
 #include "Components/InputComponent.h"
-#include "Components/Overlay.h"
-#include "Components/OverlaySlot.h"
-#include "Components/VerticalBox.h"
-#include "Components/VerticalBoxSlot.h"
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerInput.h"
@@ -17,7 +10,23 @@
 #include "Misc/PackageName.h"
 #include "UObject/UnrealType.h"
 
-#define LOCTEXT_NAMESPACE "ArktikaPause"
+namespace
+{
+    UArktikaPauseMenu* CreateScreen(APlayerController* PC, bool bDeath)
+    {
+        const TCHAR* Path = bDeath
+            ? TEXT("/Game/Root/UI-UX/GameMenu/WBP_DeathScreen.WBP_DeathScreen_C")
+            : TEXT("/Game/Root/UI-UX/GameMenu/WBP_PauseMenu.WBP_PauseMenu_C");
+        auto* ScreenClass = LoadClass<UArktikaPauseMenu>(nullptr, Path);
+        return ScreenClass ? CreateWidget<UArktikaPauseMenu>(PC, ScreenClass) : nullptr;
+    }
+    bool IsPlayerDead(APawn* Pawn)
+    {
+        if (!IsValid(Pawn)) return false;
+        const auto* Dead = FindFProperty<FBoolProperty>(Pawn->GetClass(), TEXT("IsDead"));
+        return Dead && Dead->GetPropertyValue_InContainer(Pawn);
+    }
+}
 
 bool UArktikaPauseSubsystem::DoesSupportWorldType(EWorldType::Type Type) const
 {
@@ -37,10 +46,13 @@ void UArktikaPauseSubsystem::OnWorldBeginPlay(UWorld& World)
     if (World.WorldType == EWorldType::PIE)
         PauseInput->BindKey(EKeys::P, IE_Pressed, this, &ThisClass::OpenPause);
     PC->PushInputComponent(PauseInput);
+    // Let the character finish its Blueprint damage/death events before taking over input.
+    DeathCheck = FWorldDelegates::OnWorldTickEnd.AddUObject(this, &ThisClass::CheckDeath);
 }
 
 void UArktikaPauseSubsystem::Deinitialize()
 {
+    FWorldDelegates::OnWorldTickEnd.Remove(DeathCheck);
     if (IsValid(PauseInput))
     {
         if (auto* PC = Cast<APlayerController>(PauseInput->GetOwner()))
@@ -51,15 +63,36 @@ void UArktikaPauseSubsystem::Deinitialize()
     Super::Deinitialize();
 }
 
+void UArktikaPauseSubsystem::CheckDeath(UWorld* World, ELevelTick, float)
+{
+    if (World != GetWorld() || !IsValid(PauseInput) || World->bIsTearingDown) return;
+    auto* PC = Cast<APlayerController>(PauseInput->GetOwner());
+    APawn* Pawn = IsValid(PC) ? PC->GetPawn() : nullptr;
+    if (!IsPlayerDead(Pawn)) return;
+
+    // Death is terminal until map travel, even when the player opens the main menu.
+    FWorldDelegates::OnWorldTickEnd.Remove(DeathCheck);
+    auto* Menu = CreateScreen(PC, true);
+    if (!Menu || !Menu->ShowMenu(true))
+    {
+        UE_LOG(LogTemp, Error, TEXT("Arktika: failed to display the death screen."));
+        return;
+    }
+    if (auto* HUDRef = FindFProperty<FObjectPropertyBase>(Pawn->GetClass(), TEXT("HUDRef")))
+    {
+        auto* HUD = Cast<UUserWidget>(HUDRef->GetObjectPropertyValue_InContainer(Pawn));
+        if (IsValid(HUD)) HUD->SetVisibility(ESlateVisibility::Collapsed);
+    }
+}
+
 void UArktikaPauseSubsystem::OpenPause()
 {
     auto* PC = Cast<APlayerController>(PauseInput->GetOwner());
     APawn* Pawn = PC ? PC->GetPawn() : nullptr;
     if (!IsValid(Pawn) || UGameplayStatics::IsGamePaused(this)) return;
-    const auto* Dead = FindFProperty<FBoolProperty>(Pawn->GetClass(), TEXT("IsDead"));
-    if (Dead && Dead->GetPropertyValue_InContainer(Pawn)) return;
-    if (auto* Menu = CreateWidget<UArktikaPauseMenu>(PC))
-        Menu->ShowPause();
+    if (IsPlayerDead(Pawn)) return;
+    if (auto* Menu = CreateScreen(PC, false))
+        Menu->ShowMenu(false);
 }
 
 FString UArktikaPauseMenu::CurrentMap() const
@@ -68,56 +101,64 @@ FString UArktikaPauseMenu::CurrentMap() const
     return FPackageName::GetLongPackagePath(Package) / UGameplayStatics::GetCurrentLevelName(this, true);
 }
 
-bool UArktikaPauseMenu::ShowPause()
+bool UArktikaPauseMenu::ShowMenu(bool bAfterDeath)
 {
+    bDeath = bAfterDeath;
     auto* PC = GetOwningPlayer();
-    auto* RowClass = LoadClass<UMainMenuButton>(nullptr,
-        TEXT("/Game/Root/UI-UX/MainMenu/Widgets/WBP_MainMenuButton.WBP_MainMenuButton_C"));
-    if (!PC || !RowClass || !WidgetTree || !PC->GetGameInstance()) return false;
-    auto* Root = WidgetTree->ConstructWidget<UOverlay>();
-    WidgetTree->RootWidget = Root;
-    auto Fill = [Root](UWidget* Child)
+    if (!PC || !PC->GetGameInstance()) return false;
+    auto Row = [this](FName Name) { return Cast<UMainMenuButton>(GetWidgetFromName(Name)); };
+    Actions = GetWidgetFromName(TEXT("MenuActions"));
+    DeathTitle = GetWidgetFromName(TEXT("TitleGroup"));
+    FirstRow = Row(TEXT("ResumeButton"));
+    auto* Last = Row(TEXT("CheckpointButton"));
+    auto* Restart = Row(TEXT("RestartButton"));
+    auto* Exit = Row(TEXT("MainMenuButton"));
+    if (!Actions || !Last || !Restart || !Exit || (bDeath ? !DeathTitle : !FirstRow))
     {
-        auto* Layer = Root->AddChildToOverlay(Child);
-        Layer->SetHorizontalAlignment(HAlign_Fill);
-        Layer->SetVerticalAlignment(VAlign_Fill);
-    };
-    auto* Blur = WidgetTree->ConstructWidget<UBackgroundBlur>();
-    Blur->SetBlurStrength(4.f);
-    Fill(Blur);
-    auto* Shade = WidgetTree->ConstructWidget<UBorder>();
-    Shade->SetBrushColor(FLinearColor::FromSRGBColor(FColor(6, 6, 9, 118)));
-    Fill(Shade);
-    auto* List = WidgetTree->ConstructWidget<UVerticalBox>();
-    auto* Side = Root->AddChildToOverlay(List);
-    Side->SetHorizontalAlignment(HAlign_Left);
-    Side->SetVerticalAlignment(VAlign_Center);
-    Side->SetPadding(FMargin(52.f, 0.f, 0.f, 0.f));
-    auto AddRow = [PC, RowClass, List](const FText& Label)
-    {
-        auto* Row = CreateWidget<UMainMenuButton>(PC, RowClass);
-        Row->SetLabel(Label);
-        Row->SetColorAndOpacity(FLinearColor(0.78f, 0.78f, 0.8f, 1.f));
-        List->AddChildToVerticalBox(Row)->SetPadding(FMargin(0.f, 7.f));
-        return Row;
-    };
-    FirstRow = AddRow(LOCTEXT("Resume", "ПРОДОЛЖИТЬ"));
-    FirstRow->OnClicked.AddDynamic(this, &ThisClass::Resume);
-    auto* Last = AddRow(LOCTEXT("Checkpoint", "ПОСЛЕДНИЙ ЧЕКПОИНТ"));
+        UE_LOG(LogTemp, Error, TEXT("Missing menu controls in %s"), *GetClass()->GetPathName());
+        return false;
+    }
+    if (!bDeath) FirstRow->OnClicked.AddDynamic(this, &ThisClass::Resume);
     Last->SetIsEnabled(ArktikaCheckpoint::CheckpointMap(PC->GetGameInstance()) == CurrentMap());
     Last->OnClicked.AddDynamic(this, &ThisClass::RestoreCheckpoint);
-    AddRow(LOCTEXT("Restart", "НАЧАТЬ УРОВЕНЬ ЗАНОВО"))->OnClicked.AddDynamic(this, &ThisClass::RestartLevel);
-    AddRow(LOCTEXT("Menu", "ВЫЙТИ В ГЛАВНОЕ МЕНЮ"))->OnClicked.AddDynamic(this, &ThisClass::ExitToMenu);
-
-    if (!UGameplayStatics::SetGamePaused(this, true)) return false;
+    Restart->OnClicked.AddDynamic(this, &ThisClass::RestartLevel);
+    Exit->OnClicked.AddDynamic(this, &ThisClass::ExitToMenu);
+    if (!UGameplayStatics::IsGamePaused(this) && !UGameplayStatics::SetGamePaused(this, true) && !bDeath) return false;
+    if (bDeath)
+    {
+        FirstRow = Last->GetIsEnabled() ? Last : Restart;
+        SetRenderOpacity(0.f);
+        DeathTitle->SetRenderOpacity(0.f);
+        Actions->SetRenderOpacity(0.f);
+        ActionsOrigin = Actions->GetRenderTransform().Translation;
+        Actions->SetIsEnabled(false);
+    }
     bOpen = true;
     bPreviousCursor = PC->ShouldShowMouseCursor();
     AddToViewport(100);
     if (PC->PlayerInput) PC->PlayerInput->FlushPressedKeys();
     PC->SetShowMouseCursor(true);
     PC->SetInputMode(FInputModeUIOnly().SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock));
-    FirstRow->FocusButton();
+    if (!bDeath) FirstRow->FocusButton();
     return true;
+}
+
+void UArktikaPauseMenu::NativeTick(const FGeometry& Geometry, float DeltaTime)
+{
+    Super::NativeTick(Geometry, DeltaTime);
+    if (!bDeath || !bOpen || IntroTime >= 1.15f) return;
+    // Slate time keeps the reveal independent of slow motion and world pause.
+    IntroTime += DeltaTime;
+    SetRenderOpacity(FMath::SmoothStep(0.f, 0.5f, IntroTime));
+    DeathTitle->SetRenderOpacity(FMath::SmoothStep(0.18f, 0.76f, IntroTime));
+    const float Fade = FMath::SmoothStep(0.62f, 1.15f, IntroTime);
+    Actions->SetRenderOpacity(Fade);
+    Actions->SetRenderTranslation(ActionsOrigin + FVector2D(0.f, 12.f * (1.f - Fade)));
+    if (IntroTime >= 1.15f)
+    {
+        Actions->SetIsEnabled(true);
+        FirstRow->FocusButton();
+    }
 }
 
 FReply UArktikaPauseMenu::NativeOnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Key)
@@ -126,7 +167,7 @@ FReply UArktikaPauseMenu::NativeOnPreviewKeyDown(const FGeometry& Geometry, cons
     if (K == EKeys::Escape || K == EKeys::Gamepad_Special_Right || K == EKeys::Gamepad_FaceButton_Right ||
         (K == EKeys::P && GetWorld()->WorldType == EWorldType::PIE))
     {
-        if (!Key.IsRepeat()) Resume();
+        if (!bDeath && !Key.IsRepeat()) Resume();
         return FReply::Handled();
     }
     return Super::NativeOnPreviewKeyDown(Geometry, Key);
@@ -134,7 +175,7 @@ FReply UArktikaPauseMenu::NativeOnPreviewKeyDown(const FGeometry& Geometry, cons
 
 FReply UArktikaPauseMenu::NativeOnMouseButtonDown(const FGeometry&, const FPointerEvent&)
 {
-    FirstRow->FocusButton();
+    if (Actions->GetIsEnabled()) FirstRow->FocusButton();
     return FReply::Handled();
 }
 
@@ -180,5 +221,3 @@ void UArktikaPauseMenu::ExitToMenu()
         UGameplayStatics::OpenLevel(this, FName(*Map));
     }
 }
-
-#undef LOCTEXT_NAMESPACE

@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
+#include "Types/SlateEnums.h"
 #include "MainMenuButton.generated.h"
 
 class SButton;
@@ -25,11 +26,15 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Menu", meta=(ExposeOnSpawn="true"))
     FText Label;
 
-    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Menu")
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Menu")
     TObjectPtr<UFont> LabelFont;
 
-    UPROPERTY(EditDefaultsOnly, Category="Menu", meta=(ClampMin="1"))
+    UPROPERTY(EditAnywhere, Category="Menu", meta=(ClampMin="1"))
     int32 FontSize = 23;
+
+    /** Align the caption within this button without moving the button itself. */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category="Menu")
+    TEnumAsByte<ETextJustify::Type> LabelAlignment = ETextJustify::Left;
 
     UPROPERTY(EditDefaultsOnly, Category="Menu", meta=(ClampMin="0"))
     float FadeDuration = 0.15f;

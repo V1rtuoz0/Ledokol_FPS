@@ -47,7 +47,7 @@ TSharedRef<SWidget> UMainMenuButton::RebuildWidget()
                             SAssignNew(Accent, SBorder).BorderImage(White).Padding(0.f)
                         ]
                     ]
-                    + SOverlay::Slot().VAlign(VAlign_Center).Padding(23.f, 0.f, 12.f, 0.f)
+                    + SOverlay::Slot().VAlign(VAlign_Center).HAlign(HAlign_Fill)
                     [
                         SAssignNew(Caption, STextBlock)
                         .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
@@ -65,6 +65,9 @@ void UMainMenuButton::SynchronizeProperties()
     {
         Button->SetEnabled(GetIsEnabled());
         Caption->SetText(Label);
+        Caption->SetJustification(LabelAlignment.GetValue());
+        Caption->SetMargin(FMargin(LabelAlignment == ETextJustify::Left ? 23.f : 12.f, 0.f,
+                                   LabelAlignment == ETextJustify::Right ? 23.f : 12.f, 0.f));
         Caption->SetFont(LabelFont ? FSlateFontInfo(LabelFont.Get(), FontSize, NAME_None)
                                    : FCoreStyle::GetDefaultFontStyle("Regular", FontSize));
         ApplyHighlight(Highlight, bWasPressed);

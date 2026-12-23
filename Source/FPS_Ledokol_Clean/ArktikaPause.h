@@ -18,6 +18,8 @@ public:
 
 private:
     void OpenPause();
+    void CheckDeath(UWorld* World, ELevelTick TickType, float DeltaTime);
+    FDelegateHandle DeathCheck;
     UPROPERTY(Transient)
     TObjectPtr<UInputComponent> PauseInput;
 };
@@ -27,9 +29,10 @@ class UArktikaPauseMenu : public UUserWidget
 {
     GENERATED_BODY()
 public:
-    bool ShowPause();
+    bool ShowMenu(bool bAfterDeath);
 
 protected:
+    virtual void NativeTick(const FGeometry& Geometry, float DeltaTime) override;
     virtual FReply NativeOnPreviewKeyDown(const FGeometry& Geometry, const FKeyEvent& Key) override;
     virtual FReply NativeOnMouseButtonDown(const FGeometry& Geometry, const FPointerEvent& Mouse) override;
 
@@ -40,6 +43,13 @@ private:
     UFUNCTION() void ExitToMenu();
     FString CurrentMap() const;
     bool bOpen = false;
+    bool bDeath = false;
+    FVector2D ActionsOrigin = FVector2D::ZeroVector;
+    float IntroTime = 0.f;
+    UPROPERTY(Transient)
+    TObjectPtr<UWidget> DeathTitle;
+    UPROPERTY(Transient)
+    TObjectPtr<UWidget> Actions;
     bool bPreviousCursor = false;
     UPROPERTY(Transient)
     TObjectPtr<UMainMenuButton> FirstRow;
