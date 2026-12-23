@@ -20,6 +20,7 @@ private:
     void OpenPause();
     void CheckDeath(UWorld* World, ELevelTick TickType, float DeltaTime);
     FDelegateHandle DeathCheck;
+    double DeathObservedAt = -1.0;
     UPROPERTY(Transient)
     TObjectPtr<UInputComponent> PauseInput;
 };
