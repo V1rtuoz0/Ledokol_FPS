@@ -2,6 +2,10 @@
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 #include "ArktikaMenuController.h"
+#include "ArktikaVolumeSubsystem.h"
+#include "Components/Border.h"
+#include "Components/Slider.h"
+#include "Components/TextBlock.h"
 #include "Engine/GameInstance.h"
 #include "GameFramework/GameUserSettings.h"
 #include "Misc/ScopeExit.h"
@@ -140,13 +144,27 @@ bool FMenuActionsTest::RunTest(const FString& Parameters)
     };
     PC->Row("SettingsButton")->OnClicked.Broadcast();
     if (!TestTrue(TEXT("Settings visible"), PC->Panel && PC->Panel->GetChildrenCount() == 5)) return false;
+    if (!TestTrue(TEXT("Volume control"), PC->VolumeSlider && PC->VolumeLabel)) return false;
+    const float Volume = UArktikaVolumeSubsystem::ReadVolume();
+    TestEqual(TEXT("Initial volume"), PC->VolumeSlider->GetValue(), Volume);
+    PC->VolumeSlider->SetValue(0.37f);
+    PC->VolumeSlider->OnValueChanged.Broadcast(0.37f);
+    TestTrue(TEXT("Volume percentage"), PC->VolumeLabel->GetText().ToString().EndsWith(TEXT("37%")));
     Choice(1)->OnClicked.Broadcast();
     Choice(2)->OnClicked.Broadcast();
     TestTrue(TEXT("Draft changes"), PC->bPendingSync != Sync && PC->PendingLimit != Limit);
     Choice(4)->OnClicked.Broadcast();
+    TestEqual(TEXT("Cancel preserves volume"), UArktikaVolumeSubsystem::ReadVolume(), Volume);
+    PC->Row("SettingsButton")->OnClicked.Broadcast();
+    TestEqual(TEXT("Reopened slider"), PC->VolumeSlider->GetValue(), Volume);
+    Choice(4)->OnClicked.Broadcast();
     TestTrue(TEXT("Back discards changes"), Config->IsVSyncEnabled() == Sync && Config->GetFrameRateLimit() == Limit);
     PC->Row("AboutButton")->OnClicked.Broadcast();
     TestEqual(TEXT("About panel"), PC->Panel->GetChildrenCount(), 2);
+    auto* Header = CastChecked<UBorder>(PC->Panel->GetChildAt(0));
+    const FString Description = CastChecked<UTextBlock>(Header->GetContent())->GetText().ToString();
+    TestFalse(TEXT("No duplicate title"), Description.Contains(TEXT("АРКТИКА")));
+    TestTrue(TEXT("Doctor starts on new line"), Description.Contains(TEXT("\nВы — судовой врач.")));
     Choice(1)->OnBack.ExecuteIfBound();
     TestFalse(TEXT("Back hides panel"), PC->Panel->IsVisible());
     PC->Row("ExitButton")->OnClicked.Broadcast();

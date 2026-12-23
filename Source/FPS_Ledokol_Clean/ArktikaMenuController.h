@@ -7,6 +7,8 @@
 class UUserWidget;
 class UMainMenuButton;
 class UVerticalBox;
+class USlider;
+class UTextBlock;
 
 UCLASS()
 class FPS_LEDOKOL_CLEAN_API AArktikaMenuController : public APlayerController
@@ -35,6 +37,10 @@ private:
     TObjectPtr<UMainMenuButton> SyncButton;
     UPROPERTY(Transient)
     TObjectPtr<UMainMenuButton> LimitButton;
+    UPROPERTY(Transient)
+    TObjectPtr<USlider> VolumeSlider;
+    UPROPERTY(Transient)
+    TObjectPtr<UTextBlock> VolumeLabel;
     bool bTravelling = false;
     bool bPendingSync = false;
     float PendingLimit = 0.f;
@@ -44,6 +50,8 @@ private:
     void OpenPanel(FName Source, const FText& Message);
     UMainMenuButton* AddChoice(const FText& Label);
     void RefreshSettings();
+    void AddVolumeControl();
+    UFUNCTION() void PreviewVolume(float Value);
     void Travel(bool bResume);
     UFUNCTION() void Back();
     UFUNCTION() void ContinueGame();

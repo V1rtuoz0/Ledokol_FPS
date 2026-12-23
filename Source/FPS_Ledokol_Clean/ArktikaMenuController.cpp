@@ -1,10 +1,14 @@
 #include "ArktikaMenuController.h"
+#include "ArktikaVolumeSubsystem.h"
 #include "MainMenuButton.h"
 #include "Blueprint/UserWidget.h"
 #include "Blueprint/WidgetTree.h"
 #include "Components/Border.h"
 #include "Components/CanvasPanel.h"
 #include "Components/CanvasPanelSlot.h"
+#include "Components/HorizontalBox.h"
+#include "Components/HorizontalBoxSlot.h"
+#include "Components/Slider.h"
 #include "Components/TextBlock.h"
 #include "Components/VerticalBox.h"
 #include "Components/VerticalBoxSlot.h"
@@ -104,7 +108,22 @@ void AArktikaMenuController::OpenPanel(FName Source, const FText& Message)
     Text->SetColorAndOpacity(FLinearColor::FromSRGBColor(FColor(226, 189, 170)));
     Text->SetAutoWrapText(true);
     Text->SetText(Message);
-    Header->SetContent(Text);
+    if (Source == "SettingsButton")
+    {
+        VolumeLabel = Text;
+        Text->SetMinDesiredWidth(205.f);
+        auto* Line = MainMenu->WidgetTree->ConstructWidget<UHorizontalBox>();
+        Header->SetContent(Line);
+        Line->AddChildToHorizontalBox(Text)->SetVerticalAlignment(VAlign_Center);
+        AddVolumeControl();
+        auto* Track = Line->AddChildToHorizontalBox(VolumeSlider);
+        Track->SetPadding(FMargin(18.f, 0.f, 0.f, 0.f));
+        Track->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
+    }
+    else
+    {
+        Header->SetContent(Text);
+    }
     Panel->AddChildToVerticalBox(Header)->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
 }
 
@@ -123,6 +142,12 @@ void AArktikaMenuController::Back()
     Panel->SetVisibility(ESlateVisibility::Collapsed);
     Options->SetVisibility(ESlateVisibility::SelfHitTestInvisible);
     SyncButton = LimitButton = nullptr;
+    if (VolumeSlider)
+    {
+        UArktikaVolumeSubsystem::SetVolume(GetWorld(), UArktikaVolumeSubsystem::ReadVolume(), false);
+        VolumeSlider = nullptr;
+        VolumeLabel = nullptr;
+    }
     RefreshCheckpoint();
     (ReturnFocus->GetIsEnabled() ? ReturnFocus.Get() : Row("NewGameButton"))->FocusButton();
 }
@@ -155,7 +180,7 @@ void AArktikaMenuController::Travel(bool bResume)
 {
     if (bTravelling) return;
     auto* GI = GetGameInstance();
-    const FString Map = bResume ? CheckpointMap(GI) : FString(TEXT("/Game/Root/Levels/L_LvL_Na_Kubah"));
+    const FString Map = bResume ? CheckpointMap(GI) : FString(TEXT("/Game/Root/Levels/L_MedOtsek_new"));
     auto* Restore = FindFProperty<FBoolProperty>(GI->GetClass(), TEXT("LoadFromCheckpoint"));
     auto* Clear = GI->FindFunction(TEXT("ClearCheckpoint"));
     if (Map.IsEmpty() || !FPackageName::DoesPackageExist(Map) || !Restore ||
@@ -182,7 +207,7 @@ void AArktikaMenuController::Settings()
     if (!Config) return;
     bPendingSync = Config->IsVSyncEnabled();
     PendingLimit = Config->GetFrameRateLimit();
-    OpenPanel("SettingsButton", LOCTEXT("Video", "НАСТРОЙКИ ЭКРАНА"));
+    OpenPanel("SettingsButton", FText::GetEmpty());
     SyncButton = AddChoice(FText::GetEmpty());
     LimitButton = AddChoice(FText::GetEmpty());
     RefreshSettings();
@@ -191,6 +216,28 @@ void AArktikaMenuController::Settings()
     AddChoice(LOCTEXT("Apply", "ПРИМЕНИТЬ"))->OnClicked.AddDynamic(this, &ThisClass::ApplySettings);
     AddChoice(LOCTEXT("Back", "НАЗАД"))->OnClicked.AddDynamic(this, &ThisClass::Back);
     SyncButton->FocusButton();
+}
+
+void AArktikaMenuController::AddVolumeControl()
+{
+    VolumeSlider = MainMenu->WidgetTree->ConstructWidget<USlider>();
+    VolumeSlider->SetStepSize(0.01f);
+    VolumeSlider->SetSliderBarColor(FLinearColor::FromSRGBColor(FColor(196, 159, 144)));
+    VolumeSlider->SetSliderHandleColor(FLinearColor::FromSRGBColor(FColor(232, 60, 53)));
+    auto Style = VolumeSlider->GetWidgetStyle();
+    Style.SetBarThickness(4.f);
+    VolumeSlider->SetWidgetStyle(Style);
+    VolumeSlider->SetValue(UArktikaVolumeSubsystem::ReadVolume());
+    VolumeSlider->OnValueChanged.AddDynamic(this, &ThisClass::PreviewVolume);
+    PreviewVolume(VolumeSlider->GetValue());
+}
+
+void AArktikaMenuController::PreviewVolume(float Value)
+{
+    if (!VolumeLabel) return;
+    VolumeLabel->SetText(FText::Format(LOCTEXT("Volume", "ГРОМКОСТЬ   {0}%"),
+        FText::AsNumber(FMath::RoundToInt(Value * 100.f))));
+    UArktikaVolumeSubsystem::SetVolume(GetWorld(), Value, false);
 }
 
 void AArktikaMenuController::RefreshSettings()
@@ -227,6 +274,10 @@ void AArktikaMenuController::ApplySettings()
         Config->SetFrameRateLimit(PendingLimit);
         Config->ApplyNonResolutionSettings();
         Config->SaveSettings();
+        if (VolumeSlider)
+        {
+            UArktikaVolumeSubsystem::SetVolume(GetWorld(), VolumeSlider->GetValue(), true);
+        }
     }
     Back();
 }
@@ -234,7 +285,7 @@ void AArktikaMenuController::ApplySettings()
 void AArktikaMenuController::About()
 {
     OpenPanel("AboutButton", LOCTEXT("Description",
-        "АРКТИКА\n\nЛедокол застрял во льдах. Экипаж заражён. "
+        "Ледокол застрял во льдах. Экипаж заражён.\n"
         "Вы — судовой врач. Пробейтесь к реактору и выясните, что случилось на борту."));
     auto* Close = AddChoice(LOCTEXT("Back", "НАЗАД"));
     Close->OnClicked.AddDynamic(this, &ThisClass::Back);
