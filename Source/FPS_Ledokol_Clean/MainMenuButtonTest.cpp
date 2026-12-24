@@ -183,6 +183,12 @@ bool FMenuActionsTest::RunTest(const FString& Parameters)
         PC->RefreshCheckpoint();
         PC->Row("NewGameButton")->FocusButton();
     };
+    Flag->SetPropertyValue_InContainer(GI, false);
+    PC->Row("NewGameButton")->OnClicked.Broadcast();
+    if (!TestEqual(TEXT("Level selection without checkpoint"), PC->Panel->GetChildrenCount(), 4)) return false;
+    TestFalse(TEXT("Selecting New Game alone does not travel"), PC->bTravelling);
+    Choice(3)->OnClicked.Broadcast();
+    TestTrue(TEXT("Back from level selection"), PC->Options->IsVisible());
     Flag->SetPropertyValue_InContainer(GI, true);
     for (TFieldIterator<FProperty> It(Data->Struct); It; ++It)
     {
@@ -194,8 +200,18 @@ bool FMenuActionsTest::RunTest(const FString& Parameters)
     PC->RefreshCheckpoint();
     TestTrue(TEXT("Continue available for valid checkpoint"), PC->Row("ContinueButton")->GetIsEnabled());
     PC->Row("NewGameButton")->OnClicked.Broadcast();
-    TestTrue(TEXT("Restart asks first"), PC->Panel->IsVisible() && !PC->bTravelling);
+    if (!TestEqual(TEXT("Choose a level before confirming"), PC->Panel->GetChildrenCount(), 4)) return false;
+    Choice(1)->OnClicked.Broadcast();
+    TestEqual(TEXT("Version 1"), PC->PendingMap, FString(TEXT("/Game/Root/Levels/L_LvL_Na_Kubah")));
+    if (!TestEqual(TEXT("Confirm overwrite"), PC->Panel->GetChildrenCount(), 3)) return false;
     Choice(2)->OnClicked.Broadcast();
+    if (!TestEqual(TEXT("Cancel returns to levels"), PC->Panel->GetChildrenCount(), 4)) return false;
+    Choice(2)->OnClicked.Broadcast();
+    TestEqual(TEXT("Version 2"), PC->PendingMap, FString(TEXT("/Game/Root/Levels/L_MedOtsek_new")));
+    Choice(1)->OnBack.ExecuteIfBound();
+    TestTrue(TEXT("Back cancels selection"), PC->PendingMap.IsEmpty() && !PC->bTravelling);
+    Choice(1)->OnBack.ExecuteIfBound();
+    TestTrue(TEXT("Back returns to main menu"), PC->Options->IsVisible());
     TestTrue(TEXT("Cancel preserves checkpoint"), Flag->GetPropertyValue_InContainer(GI));
     return true;
 }

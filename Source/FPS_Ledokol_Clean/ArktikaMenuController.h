@@ -42,6 +42,7 @@ private:
     UPROPERTY(Transient)
     TObjectPtr<UTextBlock> VolumeLabel;
     bool bTravelling = false;
+    FString PendingMap;
     bool bPendingSync = false;
     float PendingLimit = 0.f;
 
@@ -56,6 +57,9 @@ private:
     UFUNCTION() void Back();
     UFUNCTION() void ContinueGame();
     UFUNCTION() void NewGame();
+    UFUNCTION() void ChooseCubes();
+    UFUNCTION() void ChooseMedBay();
+    void SelectLevel(const TCHAR* Map);
     UFUNCTION() void StartFresh();
     UFUNCTION() void Settings();
     UFUNCTION() void ToggleSync();

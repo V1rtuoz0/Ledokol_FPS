@@ -24,6 +24,13 @@
 #define LOCTEXT_NAMESPACE "ArktikaMenu"
 
 using ArktikaCheckpoint::CheckpointMap;
+
+namespace
+{
+    constexpr TCHAR CubesMap[] = TEXT("/Game/Root/Levels/L_LvL_Na_Kubah");
+    constexpr TCHAR MedBayMap[] = TEXT("/Game/Root/Levels/L_MedOtsek_new");
+}
+
 UMainMenuButton* AArktikaMenuController::Row(FName Name) const
 {
     return Cast<UMainMenuButton>(MainMenu->GetWidgetFromName(Name));
@@ -111,6 +118,7 @@ UMainMenuButton* AArktikaMenuController::AddChoice(const FText& Label)
 void AArktikaMenuController::Back()
 {
     if (!Panel || bTravelling) return;
+    PendingMap.Reset();
     Panel->SetVisibility(ESlateVisibility::Collapsed);
     Options->SetVisibility(ESlateVisibility::SelfHitTestInvisible);
     SyncButton = LimitButton = nullptr;
@@ -131,15 +139,43 @@ void AArktikaMenuController::ContinueGame()
 
 void AArktikaMenuController::NewGame()
 {
+    if (bTravelling) return;
+    OpenPanel("NewGameButton", LOCTEXT("ChooseLevel", "ВЫБЕРИТЕ УРОВЕНЬ"));
+    auto* Cubes = AddChoice(LOCTEXT("LevelCubes", "УРОВЕНЬ 1"));
+    auto* MedBay = AddChoice(LOCTEXT("LevelMedBay", "УРОВЕНЬ 2"));
+    Cubes->OnClicked.AddDynamic(this, &ThisClass::ChooseCubes);
+    MedBay->OnClicked.AddDynamic(this, &ThisClass::ChooseMedBay);
+    AddChoice(LOCTEXT("Back", "НАЗАД"))->OnClicked.AddDynamic(this, &ThisClass::Back);
+    (PendingMap == MedBayMap ? MedBay : Cubes)->FocusButton();
+    PendingMap.Reset();
+}
+
+void AArktikaMenuController::ChooseCubes()
+{
+    SelectLevel(CubesMap);
+}
+
+void AArktikaMenuController::ChooseMedBay()
+{
+    SelectLevel(MedBayMap);
+}
+
+void AArktikaMenuController::SelectLevel(const TCHAR* Map)
+{
+    if (bTravelling) return;
+    PendingMap = Map;
     if (!ArktikaCheckpoint::HasCheckpoint(GetGameInstance()))
     {
         StartFresh();
         return;
     }
     OpenPanel("NewGameButton", LOCTEXT("Overwrite", "НАЧАТЬ ЗАНОВО?\nТекущая контрольная точка будет потеряна."));
-    AddChoice(LOCTEXT("Start", "НАЧАТЬ ЗАНОВО"))->OnClicked.AddDynamic(this, &ThisClass::StartFresh);
+    auto* Start = AddChoice(LOCTEXT("Start", "НАЧАТЬ ЗАНОВО"));
+    Start->OnClicked.AddDynamic(this, &ThisClass::StartFresh);
+    Start->OnBack.BindUObject(this, &ThisClass::NewGame);
     auto* Cancel = AddChoice(LOCTEXT("Cancel", "ОТМЕНА"));
-    Cancel->OnClicked.AddDynamic(this, &ThisClass::Back);
+    Cancel->OnClicked.AddDynamic(this, &ThisClass::NewGame);
+    Cancel->OnBack.BindUObject(this, &ThisClass::NewGame);
     Cancel->FocusButton();
 }
 
@@ -152,7 +188,7 @@ void AArktikaMenuController::Travel(bool bResume)
 {
     if (bTravelling) return;
     auto* GI = GetGameInstance();
-    const FString Map = bResume ? CheckpointMap(GI) : FString(TEXT("/Game/Root/Levels/L_MedOtsek_new"));
+    const FString Map = bResume ? CheckpointMap(GI) : PendingMap;
     using ArktikaCheckpoint::ETravel;
     if (!ArktikaCheckpoint::Prepare(GI, Map, bResume ? ETravel::Restore : ETravel::Restart))
     {

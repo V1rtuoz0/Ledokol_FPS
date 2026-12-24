@@ -11,6 +11,7 @@
 #include "AIAgentPreset.generated.h"
 
 class AActor;
+class UMaterialInterface;
 class USoundBase;
 
 /**
@@ -38,6 +39,10 @@ public:
 	/** Skeletal mesh applied to the AI character (e.g. GasMask). */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Appearance")
 	TObjectPtr<USkeletalMesh> BotMesh = nullptr;
+
+	/** Optional infection effect for this archetype. Null uses the mesh's default overlay. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Appearance")
+	TObjectPtr<UMaterialInterface> InfectionOverlay = nullptr;
 
 	/** Animation Blueprint class applied to BotMesh (e.g. ABP_GasMask). */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "GOAP|Appearance")
