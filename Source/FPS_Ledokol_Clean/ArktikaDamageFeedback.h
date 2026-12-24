@@ -3,7 +3,18 @@
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
 #include "Subsystems/WorldSubsystem.h"
+#include "UObject/UnrealType.h"
+#include "UObject/WeakFieldPtr.h"
 #include "ArktikaDamageFeedback.generated.h"
+
+class AActor;
+class AController;
+class APawn;
+class UDamageType;
+class UMaterialInterface;
+class UPrimitiveComponent;
+class USoundBase;
+class UStaticMesh;
 
 UCLASS()
 class UArktikaDamageFeedback : public UWorldSubsystem
