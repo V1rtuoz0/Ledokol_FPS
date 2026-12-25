@@ -1,4 +1,5 @@
 #include "GasMaskAnimInstance.h"
+#include "ArktikaAnimInterfaces.h"
 #include "Animation/AnimMontage.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -18,21 +19,6 @@ void UGasMaskAnimInstance::NativeInitializeAnimation()
 		PrevActorYaw = Pawn->GetActorRotation().Yaw;
 		bHasPrevYaw = true;
 	}
-}
-
-bool UGasMaskAnimInstance::ReadPawnBoolProperty(const APawn* Pawn, FName PropertyName, bool bDefaultValue)
-{
-	if (!Pawn)
-	{
-		return bDefaultValue;
-	}
-
-	if (const FBoolProperty* BoolProp = FindFProperty<FBoolProperty>(Pawn->GetClass(), PropertyName))
-	{
-		return BoolProp->GetPropertyValue_InContainer(Pawn);
-	}
-
-	return bDefaultValue;
 }
 
 bool UGasMaskAnimInstance::IsStationaryFullBodyMontage(const UAnimMontage* Montage)
@@ -101,12 +87,25 @@ void UGasMaskAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 		Direction = 0.0f;
 	}
 
-	// 2. Stance, Combat Aiming, and Death flags synced from BP_AICharacter
-	bIsDead = ReadPawnBoolProperty(Pawn, TEXT("bIsDead"), false);
-
+	// 2. Stance, Combat Aiming, and Death flags synced from BP_AICharacter via typed IArktikaAnimStateProvider
 	const bool bCharCrouched = Character ? Character->bIsCrouched : false;
-	const bool bBPCrouching = ReadPawnBoolProperty(Pawn, TEXT("bIsCrouching"), false);
-	bIsCrouching = bCharCrouched || bBPCrouching;
+	if (Pawn->Implements<UArktikaAnimStateProvider>())
+	{
+		bool bProviderDead = false;
+		bool bProviderCrouching = false;
+		bool bProviderAiming = false;
+		IArktikaAnimStateProvider::Execute_GetAnimStateFlags(Pawn, bProviderDead, bProviderCrouching, bProviderAiming);
+		bIsDead = bProviderDead;
+		bIsCrouching = bCharCrouched || bProviderCrouching;
+		bIsAiming = bProviderAiming;
+	}
+	else
+	{
+		bIsDead = false;
+		bIsCrouching = bCharCrouched;
+		const AAIController* AICtrl = Cast<AAIController>(Pawn->GetController());
+		bIsAiming = AICtrl && (AICtrl->GetFocusActor() != nullptr);
+	}
 
 	// 2b. Prevent unnatural "sliding" during stationary Stand/Crouch/Cover full-body montages:
 	//     If the pawn begins translating horizontally (> 20 cm/s), cleanly blend out any stationary montage
@@ -121,20 +120,6 @@ void UGasMaskAnimInstance::NativeUpdateAnimation(float DeltaSeconds)
 	else
 	{
 		bIsPlayingStationaryMontage = bStationaryMontage;
-	}
-
-	// Explicit bIsAiming flag from BP_AICharacter; if absent, check AIController focus as fallback
-	if (FindFProperty<FBoolProperty>(Pawn->GetClass(), TEXT("bIsAiming")))
-	{
-		bIsAiming = ReadPawnBoolProperty(Pawn, TEXT("bIsAiming"), false);
-	}
-	else if (const AAIController* AICtrl = Cast<AAIController>(Pawn->GetController()))
-	{
-		bIsAiming = (AICtrl->GetFocusActor() != nullptr);
-	}
-	else
-	{
-		bIsAiming = false;
 	}
 
 	bIsSprinting = (Speed > 475.0f) && !bIsCrouching;

@@ -82,7 +82,6 @@ public:
 		bool bInTurnRight);
 
 private:
-	static bool ReadPawnBoolProperty(const APawn* Pawn, FName PropertyName, bool bDefaultValue = false);
 	static bool IsStationaryFullBodyMontage(const UAnimMontage* Montage);
 
 	float PrevActorYaw = 0.0f;

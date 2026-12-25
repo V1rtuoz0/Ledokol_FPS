@@ -5,6 +5,7 @@
 #include "ArktikaMenuController.generated.h"
 
 class UUserWidget;
+class UArktikaMainMenuWidget;
 class UMainMenuButton;
 class UVerticalBox;
 class USlider;
@@ -23,7 +24,7 @@ protected:
     TSubclassOf<UUserWidget> MenuClass;
 
     UPROPERTY(Transient, BlueprintReadOnly, Category="Menu")
-    TObjectPtr<UUserWidget> MainMenu;
+    TObjectPtr<UArktikaMainMenuWidget> MainMenu;
 
 private:
     friend class FMenuActionsTest;
@@ -46,9 +47,8 @@ private:
     bool bPendingSync = false;
     float PendingLimit = 0.f;
 
-    UMainMenuButton* Row(FName Name) const;
     void RefreshCheckpoint();
-    void OpenPanel(FName Source, const FText& Message);
+    void OpenPanel(UMainMenuButton* SourceButton, const FText& Message);
     UMainMenuButton* AddChoice(const FText& Label);
     void RefreshSettings();
     void AddVolumeControl();

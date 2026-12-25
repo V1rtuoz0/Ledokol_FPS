@@ -1,5 +1,6 @@
 #include "ArktikaMenuController.h"
 #include "ArktikaCheckpoint.h"
+#include "ArktikaMainMenuWidget.h"
 #include "ArktikaVolumeSubsystem.h"
 #include "MainMenuButton.h"
 #include "Blueprint/UserWidget.h"
@@ -31,44 +32,44 @@ namespace
     constexpr TCHAR MedBayMap[] = TEXT("/Game/Root/Levels/L_MedOtsek_new");
 }
 
-UMainMenuButton* AArktikaMenuController::Row(FName Name) const
-{
-    return Cast<UMainMenuButton>(MainMenu->GetWidgetFromName(Name));
-}
-
 void AArktikaMenuController::BeginPlay()
 {
     Super::BeginPlay();
     if (!IsLocalController() || MainMenu) return;
     if (!ensureMsgf(MenuClass, TEXT("Set MenuClass on the main menu controller"))) return;
-    MainMenu = CreateWidget<UUserWidget>(this, MenuClass);
-    if (!ensure(MainMenu)) return;
-    Options = Cast<UVerticalBox>(MainMenu->GetWidgetFromName(TEXT("MenuOptions")));
-    if (!ensure(Options && Cast<UCanvasPanelSlot>(Options->Slot) && Row("ContinueButton")
-        && Row("NewGameButton") && Row("SettingsButton") && Row("AboutButton") && Row("ExitButton"))) return;
+    UUserWidget* RawMenu = CreateWidget<UUserWidget>(this, MenuClass);
+    MainMenu = Cast<UArktikaMainMenuWidget>(RawMenu);
+    if (!ensureMsgf(MainMenu && MainMenu->HasAllRequiredWidgets(),
+        TEXT("MenuClass must derive from UArktikaMainMenuWidget with all BindWidget controls"))) return;
+    Options = MainMenu->MenuOptions;
+    if (!ensure(Options && Cast<UCanvasPanelSlot>(Options->Slot))) return;
 
-    Row("ContinueButton")->OnClicked.AddDynamic(this, &ThisClass::ContinueGame);
-    Row("NewGameButton")->OnClicked.AddDynamic(this, &ThisClass::NewGame);
-    Row("SettingsButton")->OnClicked.AddDynamic(this, &ThisClass::Settings);
-    Row("AboutButton")->OnClicked.AddDynamic(this, &ThisClass::About);
-    Row("ExitButton")->OnClicked.AddDynamic(this, &ThisClass::AskQuit);
+    MainMenu->ContinueButton->OnClicked.AddDynamic(this, &ThisClass::ContinueGame);
+    MainMenu->NewGameButton->OnClicked.AddDynamic(this, &ThisClass::NewGame);
+    MainMenu->SettingsButton->OnClicked.AddDynamic(this, &ThisClass::Settings);
+    MainMenu->AboutButton->OnClicked.AddDynamic(this, &ThisClass::About);
+    MainMenu->ExitButton->OnClicked.AddDynamic(this, &ThisClass::AskQuit);
     RefreshCheckpoint();
     MainMenu->AddToViewport();
     SetShowMouseCursor(true);
     FInputModeUIOnly Input;
     Input.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
     SetInputMode(Input);
-    Row(Row("ContinueButton")->GetIsEnabled() ? "ContinueButton" : "NewGameButton")->FocusButton();
+    (MainMenu->ContinueButton->GetIsEnabled() ? MainMenu->ContinueButton : MainMenu->NewGameButton)->FocusButton();
 }
 
 void AArktikaMenuController::RefreshCheckpoint()
 {
-    Row("ContinueButton")->SetIsEnabled(!CheckpointMap(GetGameInstance()).IsEmpty());
+    if (MainMenu && MainMenu->ContinueButton)
+    {
+        MainMenu->ContinueButton->SetIsEnabled(!CheckpointMap(GetGameInstance()).IsEmpty());
+    }
 }
 
-void AArktikaMenuController::OpenPanel(FName Source, const FText& Message)
+void AArktikaMenuController::OpenPanel(UMainMenuButton* SourceButton, const FText& Message)
 {
-    ReturnFocus = Row(Source);
+    if (!MainMenu || !SourceButton) return;
+    ReturnFocus = SourceButton;
     Options->SetVisibility(ESlateVisibility::Collapsed);
     if (!Panel)
     {
@@ -87,7 +88,7 @@ void AArktikaMenuController::OpenPanel(FName Source, const FText& Message)
     Text->SetColorAndOpacity(FLinearColor::FromSRGBColor(FColor(226, 189, 170)));
     Text->SetAutoWrapText(true);
     Text->SetText(Message);
-    if (Source == "SettingsButton")
+    if (SourceButton == MainMenu->SettingsButton)
     {
         VolumeLabel = Text;
         Text->SetMinDesiredWidth(205.f);
@@ -129,7 +130,7 @@ void AArktikaMenuController::Back()
         VolumeLabel = nullptr;
     }
     RefreshCheckpoint();
-    (ReturnFocus->GetIsEnabled() ? ReturnFocus.Get() : Row("NewGameButton"))->FocusButton();
+    (ReturnFocus && ReturnFocus->GetIsEnabled() ? ReturnFocus.Get() : MainMenu->NewGameButton.Get())->FocusButton();
 }
 
 void AArktikaMenuController::ContinueGame()
@@ -139,8 +140,8 @@ void AArktikaMenuController::ContinueGame()
 
 void AArktikaMenuController::NewGame()
 {
-    if (bTravelling) return;
-    OpenPanel("NewGameButton", LOCTEXT("ChooseLevel", "ВЫБЕРИТЕ УРОВЕНЬ"));
+    if (bTravelling || !MainMenu) return;
+    OpenPanel(MainMenu->NewGameButton, LOCTEXT("ChooseLevel", "ВЫБЕРИТЕ УРОВЕНЬ"));
     auto* Cubes = AddChoice(LOCTEXT("LevelCubes", "УРОВЕНЬ 1"));
     auto* MedBay = AddChoice(LOCTEXT("LevelMedBay", "УРОВЕНЬ 2"));
     Cubes->OnClicked.AddDynamic(this, &ThisClass::ChooseCubes);
@@ -169,7 +170,7 @@ void AArktikaMenuController::SelectLevel(const TCHAR* Map)
         StartFresh();
         return;
     }
-    OpenPanel("NewGameButton", LOCTEXT("Overwrite", "НАЧАТЬ ЗАНОВО?\nТекущая контрольная точка будет потеряна."));
+    OpenPanel(MainMenu->NewGameButton, LOCTEXT("Overwrite", "НАЧАТЬ ЗАНОВО?\nТекущая контрольная точка будет потеряна."));
     auto* Start = AddChoice(LOCTEXT("Start", "НАЧАТЬ ЗАНОВО"));
     Start->OnClicked.AddDynamic(this, &ThisClass::StartFresh);
     Start->OnBack.BindUObject(this, &ThisClass::NewGame);
@@ -192,7 +193,7 @@ void AArktikaMenuController::Travel(bool bResume)
     using ArktikaCheckpoint::ETravel;
     if (!ArktikaCheckpoint::Prepare(GI, Map, bResume ? ETravel::Restore : ETravel::Restart))
     {
-        OpenPanel(bResume ? "ContinueButton" : "NewGameButton", LOCTEXT("Unavailable", "Не удалось открыть уровень."));
+        OpenPanel(bResume ? MainMenu->ContinueButton : MainMenu->NewGameButton, LOCTEXT("Unavailable", "Не удалось открыть уровень."));
         auto* Cancel = AddChoice(LOCTEXT("Back", "НАЗАД"));
         Cancel->OnClicked.AddDynamic(this, &ThisClass::Back);
         Cancel->FocusButton();
@@ -211,7 +212,7 @@ void AArktikaMenuController::Settings()
     if (!Config) return;
     bPendingSync = Config->IsVSyncEnabled();
     PendingLimit = Config->GetFrameRateLimit();
-    OpenPanel("SettingsButton", FText::GetEmpty());
+    OpenPanel(MainMenu->SettingsButton, FText::GetEmpty());
     SyncButton = AddChoice(FText::GetEmpty());
     LimitButton = AddChoice(FText::GetEmpty());
     RefreshSettings();
@@ -288,7 +289,7 @@ void AArktikaMenuController::ApplySettings()
 
 void AArktikaMenuController::About()
 {
-    OpenPanel("AboutButton", LOCTEXT("Description",
+    OpenPanel(MainMenu->AboutButton, LOCTEXT("Description",
         "Ледокол застрял во льдах. Экипаж заражён.\n"
         "Вы — судовой врач. Пробейтесь к реактору и выясните, что случилось на борту."));
     auto* Close = AddChoice(LOCTEXT("Back", "НАЗАД"));
@@ -298,7 +299,7 @@ void AArktikaMenuController::About()
 
 void AArktikaMenuController::AskQuit()
 {
-    OpenPanel("ExitButton", LOCTEXT("QuitPrompt", "ВЫЙТИ ИЗ ИГРЫ?"));
+    OpenPanel(MainMenu->ExitButton, LOCTEXT("QuitPrompt", "ВЫЙТИ ИЗ ИГРЫ?"));
     AddChoice(LOCTEXT("Quit", "ВЫЙТИ"))->OnClicked.AddDynamic(this, &ThisClass::Quit);
     auto* Cancel = AddChoice(LOCTEXT("Cancel", "ОТМЕНА"));
     Cancel->OnClicked.AddDynamic(this, &ThisClass::Back);

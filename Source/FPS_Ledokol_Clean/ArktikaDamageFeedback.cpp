@@ -1,5 +1,6 @@
 #include "ArktikaDamageFeedback.h"
 #include "ArktikaMenuController.h"
+#include "ArktikaPlayerInterfaces.h"
 #include "WeaponFeedback.h"
 #include "EngineUtils.h"
 #include "Engine/StaticMesh.h"
@@ -10,7 +11,6 @@
 #include "Kismet/GameplayStatics.h"
 #include "Rendering/DrawElements.h"
 #include "Sound/SoundBase.h"
-#include "UObject/UnrealType.h"
 
 bool UArktikaDamageFeedback::DoesSupportWorldType(EWorldType::Type Type) const
 {
@@ -122,63 +122,57 @@ void UArktikaHitOverlay::NativeOnInitialized()
     SamplePlayer();
 }
 
-void UArktikaHitOverlay::NativeTick(const FGeometry& Geometry, float DeltaTime)
+void UArktikaHitOverlay::NativeDestruct()
 {
-    Super::NativeTick(Geometry, DeltaTime);
-    if (UGameplayStatics::IsGamePaused(this))
-    {
-        Blue = Red = 0.f;
-        return;
-    }
-    Blue = FMath::Max(0.f, Blue - DeltaTime / 0.24f);
-    Red = FMath::Max(0.f, Red - DeltaTime / 0.55f);
-    SoundDelay = FMath::Max(0.f, SoundDelay - DeltaTime);
-    SamplePlayer();
+    UnbindPlayerEvents();
+    Super::NativeDestruct();
 }
 
-void UArktikaHitOverlay::SamplePlayer()
+void UArktikaHitOverlay::UnbindPlayerEvents()
 {
-    APawn* Pawn = GetOwningPlayerPawn();
-    const bool bNew = !Player.IsValid() || Player.Get() != Pawn;
-    if (bNew)
+    if (UArktikaPlayerEventComponent* Events = BoundEventComponent.Get())
     {
-        Blue = Red = SoundDelay = 0.f;
-        Player = Pawn;
-        if (!IsValid(Pawn)) return;
-        Health = FindFProperty<FNumericProperty>(Pawn->GetClass(), TEXT("CurrentHP"));
-        Armor = FindFProperty<FNumericProperty>(Pawn->GetClass(), TEXT("CurrentArmor"));
+        Events->OnHealthChanged.RemoveDynamic(this, &ThisClass::HandleHealthChanged);
+        Events->OnArmorChanged.RemoveDynamic(this, &ThisClass::HandleArmorChanged);
+        Events->OnArmorBroken.RemoveDynamic(this, &ThisClass::HandleArmorBroken);
     }
-    if (!Health.IsValid() || !Armor.IsValid()) return;
+    BoundEventComponent.Reset();
+}
 
-    // Sample the final Blueprint values so armor absorption and regeneration stay in BP.
-    auto Read = [Pawn](const FNumericProperty* Field) -> float
+void UArktikaHitOverlay::HandleArmorBroken()
+{
+    if (LastHP <= 0.f) return;
+    bArmorBrokenThisStep = true;
+    Blue = 1.f;
+    if (auto* Sound = NextDamageSound(BreakSounds, LastBreak))
     {
-        const void* Data = Field->ContainerPtrToValuePtr<void>(Pawn);
-        return Field->IsFloatingPoint() ? Field->GetFloatingPointPropertyValue(Data)
-                                        : Field->GetSignedIntPropertyValue(Data);
-    };
-    const float HP = Read(Health.Get());
-    const float Plates = Read(Armor.Get());
-    const float Loss = LastHP - HP;
-    const bool bBroken = LastArmor > 0.f && Plates <= 0.f;
-    LastHP = HP;
-    LastArmor = Plates;
-    if (bNew || HP <= 0.f)
+        UGameplayStatics::PlaySound2D(this, Sound, 0.75f);
+    }
+}
+
+void UArktikaHitOverlay::HandleArmorChanged(float NewArmor, float, float)
+{
+    LastArmor = NewArmor;
+}
+
+void UArktikaHitOverlay::HandleHealthChanged(float NewHealth, float, float Delta)
+{
+    const bool bJustBrokeArmor = bArmorBrokenThisStep && (Blue > 0.f);
+    bArmorBrokenThisStep = false;
+    LastHP = NewHealth;
+
+    if (NewHealth <= 0.f)
     {
         Blue = Red = 0.f;
         return;
     }
-    if (bBroken)
-    {
-        Blue = 1.f;
-        if (auto* Sound = NextDamageSound(BreakSounds, LastBreak))
-            UGameplayStatics::PlaySound2D(this, Sound, 0.75f);
-    }
+
+    const float Loss = -Delta;
     if (Loss > KINDA_SMALL_NUMBER)
     {
         Red = FMath::Max(Red, FMath::Min(1.f, 0.72f + Loss * 0.012f));
         // Prioritize the plate breaking on a penetrating hit. Keep voice lines clear during bursts.
-        if (!bBroken && Plates <= 0.f && SoundDelay <= 0.f)
+        if (!bJustBrokeArmor && LastArmor <= 0.f && SoundDelay <= 0.f)
         {
             if (auto* Voice = NextDamageSound(PainSounds, LastPain))
             {
@@ -186,6 +180,48 @@ void UArktikaHitOverlay::SamplePlayer()
                 SoundDelay = FMath::Max(0.75f, Voice->GetDuration() + 0.1f);
             }
         }
+    }
+}
+
+void UArktikaHitOverlay::NativeTick(const FGeometry& Geometry, float DeltaTime)
+{
+    Super::NativeTick(Geometry, DeltaTime);
+    if (UGameplayStatics::IsGamePaused(this))
+    {
+        Blue = Red = 0.f;
+        bArmorBrokenThisStep = false;
+        return;
+    }
+    Blue = FMath::Max(0.f, Blue - DeltaTime / 0.24f);
+    Red = FMath::Max(0.f, Red - DeltaTime / 0.55f);
+    SoundDelay = FMath::Max(0.f, SoundDelay - DeltaTime);
+    bArmorBrokenThisStep = false;
+    SamplePlayer();
+}
+
+void UArktikaHitOverlay::SamplePlayer()
+{
+    APawn* Pawn = GetOwningPlayerPawn();
+    const bool bNew = !Player.IsValid() || Player.Get() != Pawn;
+    if (!bNew)
+    {
+        return;
+    }
+
+    UnbindPlayerEvents();
+    Blue = Red = SoundDelay = 0.f;
+    bArmorBrokenThisStep = false;
+    Player = Pawn;
+    if (!IsValid(Pawn)) return;
+
+    if (UArktikaPlayerEventComponent* Events = Pawn->FindComponentByClass<UArktikaPlayerEventComponent>())
+    {
+        BoundEventComponent = Events;
+        Events->OnHealthChanged.AddUniqueDynamic(this, &ThisClass::HandleHealthChanged);
+        Events->OnArmorChanged.AddUniqueDynamic(this, &ThisClass::HandleArmorChanged);
+        Events->OnArmorBroken.AddUniqueDynamic(this, &ThisClass::HandleArmorBroken);
+        LastHP = Events->GetCachedHealth();
+        LastArmor = Events->GetCachedArmor();
     }
 }
 
@@ -234,26 +270,30 @@ bool FArktikaHitTest::RunTest(const FString& Parameters)
     if (!TestEqual(TEXT("One overlay"), Widgets.Num(), 1)) return false;
     auto* UI = CastChecked<UArktikaHitOverlay>(Widgets[0]);
     UI->SamplePlayer();
-    if (!TestTrue(TEXT("Player stats"), UI->Health.IsValid() && UI->Armor.IsValid())) return false;
+    UArktikaPlayerEventComponent* Events = UI->BoundEventComponent.Get();
+    if (!TestNotNull(TEXT("Player event bridge bound"), Events)) return false;
     TestEqual(TEXT("Player pain takes"), UI->PainSounds.Num(), 5);
     TestEqual(TEXT("Plate break takes"), UI->BreakSounds.Num(), 2);
-    APawn* Pawn = UI->Player.Get();
     const float HP = UI->LastHP, Plates = UI->LastArmor;
+    const float MaxHP = Events->GetCachedMaxHealth();
+    const float MaxArmor = Events->GetCachedMaxArmor();
     auto SetStats = [&](float H, float A)
     {
-        auto Write = [Pawn](FNumericProperty* Field, float Value)
-        {
-            void* Data = Field->ContainerPtrToValuePtr<void>(Pawn);
-            if (Field->IsFloatingPoint()) Field->SetFloatingPointPropertyValue(Data, Value);
-            else Field->SetIntPropertyValue(Data, int64(Value));
-        };
-        Write(UI->Health.Get(), H);
-        Write(UI->Armor.Get(), A);
-        UI->SamplePlayer();
+        Events->NotifyArmorChanged(A, MaxArmor);
+        Events->NotifyHealthChanged(H, MaxHP);
     };
-    ON_SCOPE_EXIT { SetStats(HP, Plates); UI->Blue = UI->Red = UI->SoundDelay = 0.f;
-        UI->LastPain = UI->LastBreak = INDEX_NONE; };
-    SetStats(100, 40);
+    ON_SCOPE_EXIT
+    {
+        Events->InitializeVitalSnapshot(HP, MaxHP, Plates, MaxArmor, false);
+        UI->LastHP = HP;
+        UI->LastArmor = Plates;
+        UI->Blue = UI->Red = UI->SoundDelay = 0.f;
+        UI->bArmorBrokenThisStep = false;
+        UI->LastPain = UI->LastBreak = INDEX_NONE;
+    };
+    Events->InitializeVitalSnapshot(100.f, MaxHP, 40.f, MaxArmor, false);
+    UI->LastHP = 100.f;
+    UI->LastArmor = 40.f;
     UI->LastPain = UI->LastBreak = INDEX_NONE;
     UI->Blue = UI->Red = UI->SoundDelay = 0.f;
     SetStats(100, 20);
