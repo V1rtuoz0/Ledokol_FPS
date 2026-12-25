@@ -1,15 +1,17 @@
 #include "MainMenuButton.h"
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
+#include "ArktikaMainMenuWidget.h"
 #include "ArktikaMenuController.h"
+#include "ArktikaSaveGame.h"
 #include "ArktikaVolumeSubsystem.h"
 #include "Components/Border.h"
 #include "Components/Slider.h"
 #include "Components/TextBlock.h"
 #include "Engine/GameInstance.h"
 #include "GameFramework/GameUserSettings.h"
+#include "Kismet/GameplayStatics.h"
 #include "Misc/ScopeExit.h"
-#include "UObject/StructOnScope.h"
 #include "Blueprint/WidgetBlueprintLibrary.h"
 #include "Components/Image.h"
 #include "Components/VerticalBox.h"
@@ -83,26 +85,33 @@ bool FMainMenuScreenTest::RunTest(const FString& Parameters)
         AddInfo(TEXT("Run on L_MainMenu_Fixed to test the menu screen."));
         return true;
     }
-    auto* Class = LoadClass<UUserWidget>(nullptr,
+    auto* Class = LoadClass<UArktikaMainMenuWidget>(nullptr,
         TEXT("/Game/Root/UI-UX/MainMenu/Widgets/WBP_MainMenu.WBP_MainMenu_C"));
-    if (!TestNotNull(TEXT("Menu blueprint"), Class)) return false;
+    if (!TestNotNull(TEXT("Menu blueprint derives from UArktikaMainMenuWidget"), Class)) return false;
     TArray<UUserWidget*> Menus;
     UWidgetBlueprintLibrary::GetAllWidgetsOfClass(World, Menus, Class, true);
     if (!TestEqual(TEXT("One menu in viewport"), Menus.Num(), 1)) return false;
-    auto* Logo = Cast<UImage>(Menus[0]->GetWidgetFromName(TEXT("ArktikaLogo")));
-    auto* List = Cast<UVerticalBox>(Menus[0]->GetWidgetFromName(TEXT("MenuOptions")));
-    TestTrue(TEXT("Logo texture"), Logo && Logo->GetBrush().GetResourceObject());
+    auto* Menu = CastChecked<UArktikaMainMenuWidget>(Menus[0]);
+    if (!TestTrue(TEXT("All BindWidget controls bound"), Menu->HasAllRequiredWidgets())) return false;
+    TestTrue(TEXT("Logo texture"), Menu->ArktikaLogo && Menu->ArktikaLogo->GetBrush().GetResourceObject());
+    UVerticalBox* List = Menu->MenuOptions;
     if (!TestTrue(TEXT("Five buttons"), List && List->GetChildrenCount() == 5)) return false;
+
+    const UArktikaSaveSubsystem* SaveSub = World->GetGameInstance()
+        ? World->GetGameInstance()->GetSubsystem<UArktikaSaveSubsystem>() : nullptr;
+    const bool bHasSavedCheckpoint = SaveSub && !SaveSub->GetCheckpointMapPath().IsEmpty();
+
     TArray<UMainMenuButton*> Rows;
     for (int32 Index = 0; Index < 5; ++Index)
     {
         auto* Row = Cast<UMainMenuButton>(List->GetChildAt(Index));
         if (!TestTrue(TEXT("Button created"), Row && Row->Button.IsValid())) return false;
         TestFalse(TEXT("Caption present"), Row->Label.IsEmpty());
-        TestEqual(TEXT("Initial availability"), Row->GetIsEnabled(), Index != 0);
+        TestEqual(TEXT("Initial availability"), Row->GetIsEnabled(), Index != 0 || bHasSavedCheckpoint);
         Rows.Add(Row);
     }
-    TestTrue(TEXT("New game focused"), Rows[1]->Button->HasKeyboardFocus());
+    const int32 ExpectedFocusIdx = bHasSavedCheckpoint ? 0 : 1;
+    TestTrue(TEXT("Initial button focused"), Rows[ExpectedFocusIdx]->Button->HasKeyboardFocus());
     const FGeometry Geometry;
     const FPointerEvent Pointer;
     Rows[2]->Button->OnMouseEnter(Geometry, Pointer);
@@ -112,9 +121,10 @@ bool FMainMenuScreenTest::RunTest(const FString& Parameters)
         TestEqual(TEXT("Only hovered row highlighted"), Row->Highlight, Row == Rows[2] ? 1.f : 0.f);
     }
     Rows[2]->Button->OnMouseLeave(Pointer);
-    Rows[1]->FocusButton();
+    Rows[ExpectedFocusIdx]->FocusButton();
     return true;
 }
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMenuActionsTest, "Arktika.UI.MenuActions",
     EAutomationTestFlags::ClientContext | EAutomationTestFlags::ProductFilter)
 
@@ -128,12 +138,10 @@ bool FMenuActionsTest::RunTest(const FString& Parameters)
     }
     auto* PC = Cast<AArktikaMenuController>(World->GetFirstPlayerController());
     if (!TestNotNull(TEXT("Menu controller"), PC)) return false;
+    if (!TestTrue(TEXT("Typed main menu widget"), PC->MainMenu && PC->MainMenu->HasAllRequiredWidgets())) return false;
     auto* GI = PC->GetGameInstance();
-    auto* Flag = FindFProperty<FBoolProperty>(GI->GetClass(), TEXT("HasCheckpoint"));
-    auto* Load = FindFProperty<FBoolProperty>(GI->GetClass(), TEXT("LoadFromCheckpoint"));
-    auto* Data = FindFProperty<FStructProperty>(GI->GetClass(), TEXT("CheckpointData"));
-    auto* Clear = GI->FindFunction(TEXT("ClearCheckpoint"));
-    if (!TestTrue(TEXT("GI checkpoint interface"), Flag && Load && Data && Clear && Clear->NumParms == 0)) return false;
+    auto* SaveSub = GI ? GI->GetSubsystem<UArktikaSaveSubsystem>() : nullptr;
+    if (!TestNotNull(TEXT("Save subsystem"), SaveSub)) return false;
     auto* Config = UGameUserSettings::GetGameUserSettings();
     if (!TestNotNull(TEXT("Settings"), Config)) return false;
     const bool Sync = Config->IsVSyncEnabled();
@@ -142,7 +150,7 @@ bool FMenuActionsTest::RunTest(const FString& Parameters)
     {
         return CastChecked<UMainMenuButton>(PC->Panel->GetChildAt(Index));
     };
-    PC->Row("SettingsButton")->OnClicked.Broadcast();
+    PC->MainMenu->SettingsButton->OnClicked.Broadcast();
     if (!TestTrue(TEXT("Settings visible"), PC->Panel && PC->Panel->GetChildrenCount() == 5)) return false;
     if (!TestTrue(TEXT("Volume control"), PC->VolumeSlider && PC->VolumeLabel)) return false;
     const float Volume = UArktikaVolumeSubsystem::ReadVolume();
@@ -155,11 +163,11 @@ bool FMenuActionsTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Draft changes"), PC->bPendingSync != Sync && PC->PendingLimit != Limit);
     Choice(4)->OnClicked.Broadcast();
     TestEqual(TEXT("Cancel preserves volume"), UArktikaVolumeSubsystem::ReadVolume(), Volume);
-    PC->Row("SettingsButton")->OnClicked.Broadcast();
+    PC->MainMenu->SettingsButton->OnClicked.Broadcast();
     TestEqual(TEXT("Reopened slider"), PC->VolumeSlider->GetValue(), Volume);
     Choice(4)->OnClicked.Broadcast();
     TestTrue(TEXT("Back discards changes"), Config->IsVSyncEnabled() == Sync && Config->GetFrameRateLimit() == Limit);
-    PC->Row("AboutButton")->OnClicked.Broadcast();
+    PC->MainMenu->AboutButton->OnClicked.Broadcast();
     TestEqual(TEXT("About panel"), PC->Panel->GetChildrenCount(), 2);
     auto* Header = CastChecked<UBorder>(PC->Panel->GetChildAt(0));
     const FString Description = CastChecked<UTextBlock>(Header->GetContent())->GetText().ToString();
@@ -167,39 +175,41 @@ bool FMenuActionsTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Doctor starts on new line"), Description.Contains(TEXT("\nВы — судовой врач.")));
     Choice(1)->OnBack.ExecuteIfBound();
     TestFalse(TEXT("Back hides panel"), PC->Panel->IsVisible());
-    PC->Row("ExitButton")->OnClicked.Broadcast();
+    PC->MainMenu->ExitButton->OnClicked.Broadcast();
     TestEqual(TEXT("Quit confirmation"), PC->Panel->GetChildrenCount(), 3);
     Choice(2)->OnClicked.Broadcast();
     TestTrue(TEXT("Cancel returns to menu"), PC->Options->IsVisible());
 
-    const bool WasSaved = Flag->GetPropertyValue_InContainer(GI);
-    void* Value = Data->ContainerPtrToValuePtr<void>(GI);
-    FStructOnScope Original(Data->Struct);
-    Data->Struct->CopyScriptStruct(Original.GetStructMemory(), Value);
+    const FString TestNs = FString::Printf(TEXT("MenuActionsTest_%s_"), *FGuid::NewGuid().ToString(EGuidFormats::Short));
+    SaveSub->SetStorageNamespaceForTests(TestNs);
     ON_SCOPE_EXIT
     {
-        Data->Struct->CopyScriptStruct(Value, Original.GetStructMemory());
-        Flag->SetPropertyValue_InContainer(GI, WasSaved);
+        SaveSub->DeleteSlot(UArktikaSaveSubsystem::DefaultPrimarySlotName);
+        UGameplayStatics::DeleteGameInSlot(TestNs + UArktikaSaveSubsystem::DefaultIndexSlotName, UArktikaSaveSubsystem::DefaultUserIndex);
+        SaveSub->ResetStorageNamespaceForTests();
         PC->RefreshCheckpoint();
-        PC->Row("NewGameButton")->FocusButton();
+        PC->MainMenu->NewGameButton->FocusButton();
     };
-    Flag->SetPropertyValue_InContainer(GI, false);
-    PC->Row("NewGameButton")->OnClicked.Broadcast();
+
+    SaveSub->ClearActiveCheckpoint();
+    PC->RefreshCheckpoint();
+    TestFalse(TEXT("Continue disabled without checkpoint"), PC->MainMenu->ContinueButton->GetIsEnabled());
+    PC->MainMenu->NewGameButton->OnClicked.Broadcast();
     if (!TestEqual(TEXT("Level selection without checkpoint"), PC->Panel->GetChildrenCount(), 4)) return false;
     TestFalse(TEXT("Selecting New Game alone does not travel"), PC->bTravelling);
     Choice(3)->OnClicked.Broadcast();
     TestTrue(TEXT("Back from level selection"), PC->Options->IsVisible());
-    Flag->SetPropertyValue_InContainer(GI, true);
-    for (TFieldIterator<FProperty> It(Data->Struct); It; ++It)
-    {
-        if (!It->GetName().StartsWith(TEXT("LevelName_"))) continue;
 
-        if (auto* P = CastField<FNameProperty>(*It)) P->SetPropertyValue_InContainer(Value, FName("L_LvL_Na_Kubah"));
-        if (auto* P = CastField<FStrProperty>(*It)) P->SetPropertyValue_InContainer(Value, TEXT("L_LvL_Na_Kubah"));
-    }
+    FArktikaCheckpointData TestCheckpoint;
+    TestCheckpoint.CheckpointID = 1;
+    TestCheckpoint.LevelName = FName("L_LvL_Na_Kubah");
+    TestCheckpoint.Health = 85.f;
+    FArktikaWorldSnapshotData EmptySnapshot;
+    TestTrue(TEXT("Saved test checkpoint"), SaveSub->SaveCheckpointToActiveSlot(TestCheckpoint, EmptySnapshot));
+
     PC->RefreshCheckpoint();
-    TestTrue(TEXT("Continue available for valid checkpoint"), PC->Row("ContinueButton")->GetIsEnabled());
-    PC->Row("NewGameButton")->OnClicked.Broadcast();
+    TestTrue(TEXT("Continue available for valid checkpoint"), PC->MainMenu->ContinueButton->GetIsEnabled());
+    PC->MainMenu->NewGameButton->OnClicked.Broadcast();
     if (!TestEqual(TEXT("Choose a level before confirming"), PC->Panel->GetChildrenCount(), 4)) return false;
     Choice(1)->OnClicked.Broadcast();
     TestEqual(TEXT("Version 1"), PC->PendingMap, FString(TEXT("/Game/Root/Levels/L_LvL_Na_Kubah")));
@@ -212,7 +222,7 @@ bool FMenuActionsTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Back cancels selection"), PC->PendingMap.IsEmpty() && !PC->bTravelling);
     Choice(1)->OnBack.ExecuteIfBound();
     TestTrue(TEXT("Back returns to main menu"), PC->Options->IsVisible());
-    TestTrue(TEXT("Cancel preserves checkpoint"), Flag->GetPropertyValue_InContainer(GI));
+    TestTrue(TEXT("Cancel preserves checkpoint"), SaveSub->HasCheckpoint());
     return true;
 }
 

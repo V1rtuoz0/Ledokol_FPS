@@ -1,6 +1,7 @@
 #include "ArktikaPause.h"
 #include "ArktikaCheckpoint.h"
 #include "ArktikaMenuController.h"
+#include "ArktikaPlayerInterfaces.h"
 #include "MainMenuButton.h"
 #include "Components/InputComponent.h"
 #include "Engine/World.h"
@@ -8,7 +9,6 @@
 #include "GameFramework/PlayerInput.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/PackageName.h"
-#include "UObject/UnrealType.h"
 
 namespace
 {
@@ -20,11 +20,58 @@ namespace
         auto* ScreenClass = LoadClass<UArktikaPauseMenu>(nullptr, Path);
         return ScreenClass ? CreateWidget<UArktikaPauseMenu>(PC, ScreenClass) : nullptr;
     }
+
     bool IsPlayerDead(APawn* Pawn)
     {
         if (!IsValid(Pawn)) return false;
-        const auto* Dead = FindFProperty<FBoolProperty>(Pawn->GetClass(), TEXT("IsDead"));
-        return Dead && Dead->GetPropertyValue_InContainer(Pawn);
+        if (const auto* Events = Pawn->FindComponentByClass<UArktikaPlayerEventComponent>())
+        {
+            return Events->IsPlayerDead();
+        }
+        if (Pawn->Implements<UArktikaPlayerStateProvider>())
+        {
+            float Health = 0.f, MaxHealth = 0.f, Armor = 0.f, MaxArmor = 0.f;
+            bool bDead = false, bFallFinished = false;
+            IArktikaPlayerStateProvider::Execute_GetPlayerVitalState(
+                Pawn, Health, MaxHealth, Armor, MaxArmor, bDead, bFallFinished);
+            return bDead;
+        }
+        return false;
+    }
+
+    bool IsPlayerDeathFallFinished(APawn* Pawn)
+    {
+        if (!IsValid(Pawn)) return true;
+        if (const auto* Events = Pawn->FindComponentByClass<UArktikaPlayerEventComponent>())
+        {
+            return Events->IsDeathFallFinished();
+        }
+        if (Pawn->Implements<UArktikaPlayerStateProvider>())
+        {
+            float Health = 0.f, MaxHealth = 0.f, Armor = 0.f, MaxArmor = 0.f;
+            bool bDead = false, bFallFinished = false;
+            IArktikaPlayerStateProvider::Execute_GetPlayerVitalState(
+                Pawn, Health, MaxHealth, Armor, MaxArmor, bDead, bFallFinished);
+            return bFallFinished;
+        }
+        return true;
+    }
+
+    UUserWidget* GetPlayerHUDWidget(APawn* Pawn)
+    {
+        if (!IsValid(Pawn)) return nullptr;
+        if (const auto* Events = Pawn->FindComponentByClass<UArktikaPlayerEventComponent>())
+        {
+            if (UUserWidget* Registered = Events->GetRegisteredHUDWidget())
+            {
+                return Registered;
+            }
+        }
+        if (Pawn->Implements<UArktikaPlayerStateProvider>())
+        {
+            return IArktikaPlayerStateProvider::Execute_GetPlayerHUDWidget(Pawn);
+        }
+        return nullptr;
     }
 }
 
@@ -38,6 +85,8 @@ void UArktikaPauseSubsystem::OnWorldBeginPlay(UWorld& World)
     Super::OnWorldBeginPlay(World);
     auto* PC = World.GetFirstPlayerController();
     if (!PC || !PC->IsLocalController() || PC->IsA<AArktikaMenuController>()) return;
+    bDeathScreenShown = false;
+    DeathObservedAt = -1.0;
     PauseInput = NewObject<UInputComponent>(PC);
     PauseInput->RegisterComponent();
     PauseInput->BindKey(EKeys::Escape, IE_Pressed, this, &ThisClass::OpenPause);
@@ -46,6 +95,7 @@ void UArktikaPauseSubsystem::OnWorldBeginPlay(UWorld& World)
     if (World.WorldType == EWorldType::PIE)
         PauseInput->BindKey(EKeys::P, IE_Pressed, this, &ThisClass::OpenPause);
     PC->PushInputComponent(PauseInput);
+    TryBindPlayerEvents(PC->GetPawn());
     // Let the character finish its Blueprint damage/death events before taking over input.
     DeathCheck = FWorldDelegates::OnWorldTickEnd.AddUObject(this, &ThisClass::CheckDeath);
 }
@@ -53,6 +103,7 @@ void UArktikaPauseSubsystem::OnWorldBeginPlay(UWorld& World)
 void UArktikaPauseSubsystem::Deinitialize()
 {
     FWorldDelegates::OnWorldTickEnd.Remove(DeathCheck);
+    UnbindPlayerEvents();
     if (IsValid(PauseInput))
     {
         if (auto* PC = Cast<APlayerController>(PauseInput->GetOwner()))
@@ -63,11 +114,83 @@ void UArktikaPauseSubsystem::Deinitialize()
     Super::Deinitialize();
 }
 
+void UArktikaPauseSubsystem::UnbindPlayerEvents()
+{
+    if (UArktikaPlayerEventComponent* Events = BoundEventComponent.Get())
+    {
+        Events->OnPlayerDied.RemoveDynamic(this, &ThisClass::HandlePlayerDied);
+        Events->OnDeathFallFinished.RemoveDynamic(this, &ThisClass::HandleDeathFallFinished);
+    }
+    BoundEventComponent.Reset();
+    ObservedPawn.Reset();
+}
+
+void UArktikaPauseSubsystem::TryBindPlayerEvents(APawn* Pawn)
+{
+    if (ObservedPawn.Get() == Pawn && (Pawn == nullptr || BoundEventComponent.IsValid()))
+    {
+        return;
+    }
+    UnbindPlayerEvents();
+    ObservedPawn = Pawn;
+    if (!IsValid(Pawn))
+    {
+        return;
+    }
+    if (UArktikaPlayerEventComponent* Events = Pawn->FindComponentByClass<UArktikaPlayerEventComponent>())
+    {
+        BoundEventComponent = Events;
+        Events->OnPlayerDied.AddUniqueDynamic(this, &ThisClass::HandlePlayerDied);
+        Events->OnDeathFallFinished.AddUniqueDynamic(this, &ThisClass::HandleDeathFallFinished);
+    }
+}
+
+void UArktikaPauseSubsystem::HandlePlayerDied()
+{
+    if (DeathObservedAt < 0.0)
+    {
+        DeathObservedAt = FPlatformTime::Seconds();
+    }
+}
+
+void UArktikaPauseSubsystem::HandleDeathFallFinished()
+{
+    if (bDeathScreenShown || !IsValid(PauseInput)) return;
+    auto* PC = Cast<APlayerController>(PauseInput->GetOwner());
+    APawn* Pawn = IsValid(PC) ? static_cast<APawn*>(PC->GetPawn()) : ObservedPawn.Get();
+    if (IsValid(PC) && IsValid(Pawn))
+    {
+        ShowDeathScreen(PC, Pawn);
+    }
+}
+
+void UArktikaPauseSubsystem::ShowDeathScreen(APlayerController* PC, APawn* Pawn)
+{
+    if (bDeathScreenShown || !IsValid(PC)) return;
+    bDeathScreenShown = true;
+    // Death is terminal until map travel, even when the player opens the main menu.
+    FWorldDelegates::OnWorldTickEnd.Remove(DeathCheck);
+    UnbindPlayerEvents();
+
+    auto* Menu = CreateScreen(PC, true);
+    if (!Menu || !Menu->ShowMenu(true))
+    {
+        UE_LOG(LogTemp, Error, TEXT("Arktika: failed to display the death screen."));
+        return;
+    }
+    if (UUserWidget* HUD = GetPlayerHUDWidget(Pawn))
+    {
+        HUD->SetVisibility(ESlateVisibility::Collapsed);
+    }
+}
+
 void UArktikaPauseSubsystem::CheckDeath(UWorld* World, ELevelTick, float)
 {
-    if (World != GetWorld() || !IsValid(PauseInput) || World->bIsTearingDown) return;
+    if (bDeathScreenShown || World != GetWorld() || !IsValid(PauseInput) || World->bIsTearingDown) return;
     auto* PC = Cast<APlayerController>(PauseInput->GetOwner());
     APawn* Pawn = IsValid(PC) ? PC->GetPawn() : nullptr;
+    TryBindPlayerEvents(Pawn);
+
     if (!IsPlayerDead(Pawn))
     {
         DeathObservedAt = -1.0;
@@ -75,8 +198,7 @@ void UArktikaPauseSubsystem::CheckDeath(UWorld* World, ELevelTick, float)
     }
 
     // BP_PlayerCharacter drives the fall. Never strand a player if the timeline is interrupted.
-    const auto* Finished = FindFProperty<FBoolProperty>(Pawn->GetClass(), TEXT("DeathFallFinished"));
-    if (Finished && !Finished->GetPropertyValue_InContainer(Pawn))
+    if (!IsPlayerDeathFallFinished(Pawn))
     {
         const double Now = FPlatformTime::Seconds();
         if (DeathObservedAt < 0.0) DeathObservedAt = Now;
@@ -84,19 +206,7 @@ void UArktikaPauseSubsystem::CheckDeath(UWorld* World, ELevelTick, float)
         UE_LOG(LogTemp, Warning, TEXT("Arktika: death fall timed out, opening the death screen."));
     }
 
-    // Death is terminal until map travel, even when the player opens the main menu.
-    FWorldDelegates::OnWorldTickEnd.Remove(DeathCheck);
-    auto* Menu = CreateScreen(PC, true);
-    if (!Menu || !Menu->ShowMenu(true))
-    {
-        UE_LOG(LogTemp, Error, TEXT("Arktika: failed to display the death screen."));
-        return;
-    }
-    if (auto* HUDRef = FindFProperty<FObjectPropertyBase>(Pawn->GetClass(), TEXT("HUDRef")))
-    {
-        auto* HUD = Cast<UUserWidget>(HUDRef->GetObjectPropertyValue_InContainer(Pawn));
-        if (IsValid(HUD)) HUD->SetVisibility(ESlateVisibility::Collapsed);
-    }
+    ShowDeathScreen(PC, Pawn);
 }
 
 void UArktikaPauseSubsystem::OpenPause()
@@ -120,32 +230,26 @@ bool UArktikaPauseMenu::ShowMenu(bool bAfterDeath)
     bDeath = bAfterDeath;
     auto* PC = GetOwningPlayer();
     if (!PC || !PC->GetGameInstance()) return false;
-    auto Row = [this](FName Name) { return Cast<UMainMenuButton>(GetWidgetFromName(Name)); };
-    Actions = GetWidgetFromName(TEXT("MenuActions"));
-    DeathTitle = GetWidgetFromName(TEXT("TitleGroup"));
-    FirstRow = Row(TEXT("ResumeButton"));
-    auto* Last = Row(TEXT("CheckpointButton"));
-    auto* Restart = Row(TEXT("RestartButton"));
-    auto* Exit = Row(TEXT("MainMenuButton"));
-    if (!Actions || !Last || !Restart || !Exit || (bDeath ? !DeathTitle : !FirstRow))
+    FirstRow = ResumeButton;
+    if (!MenuActions || !CheckpointButton || !RestartButton || !MainMenuButton || (bDeath ? !TitleGroup : !ResumeButton))
     {
-        UE_LOG(LogTemp, Error, TEXT("Missing menu controls in %s"), *GetClass()->GetPathName());
+        UE_LOG(LogTemp, Error, TEXT("Missing BindWidget menu controls in %s"), *GetClass()->GetPathName());
         return false;
     }
-    if (!bDeath) FirstRow->OnClicked.AddDynamic(this, &ThisClass::Resume);
-    Last->SetIsEnabled(ArktikaCheckpoint::CheckpointMap(PC->GetGameInstance()) == CurrentMap());
-    Last->OnClicked.AddDynamic(this, &ThisClass::RestoreCheckpoint);
-    Restart->OnClicked.AddDynamic(this, &ThisClass::RestartLevel);
-    Exit->OnClicked.AddDynamic(this, &ThisClass::ExitToMenu);
+    if (!bDeath) ResumeButton->OnClicked.AddDynamic(this, &ThisClass::Resume);
+    CheckpointButton->SetIsEnabled(ArktikaCheckpoint::CheckpointMap(PC->GetGameInstance()) == CurrentMap());
+    CheckpointButton->OnClicked.AddDynamic(this, &ThisClass::RestoreCheckpoint);
+    RestartButton->OnClicked.AddDynamic(this, &ThisClass::RestartLevel);
+    MainMenuButton->OnClicked.AddDynamic(this, &ThisClass::ExitToMenu);
     if (!UGameplayStatics::IsGamePaused(this) && !UGameplayStatics::SetGamePaused(this, true) && !bDeath) return false;
     if (bDeath)
     {
-        FirstRow = Last->GetIsEnabled() ? Last : Restart;
+        FirstRow = CheckpointButton->GetIsEnabled() ? CheckpointButton : RestartButton;
         SetRenderOpacity(0.f);
-        DeathTitle->SetRenderOpacity(0.f);
-        Actions->SetRenderOpacity(0.f);
-        ActionsOrigin = Actions->GetRenderTransform().Translation;
-        Actions->SetIsEnabled(false);
+        TitleGroup->SetRenderOpacity(0.f);
+        MenuActions->SetRenderOpacity(0.f);
+        ActionsOrigin = MenuActions->GetRenderTransform().Translation;
+        MenuActions->SetIsEnabled(false);
     }
     bOpen = true;
     bPreviousCursor = PC->ShouldShowMouseCursor();
@@ -164,13 +268,13 @@ void UArktikaPauseMenu::NativeTick(const FGeometry& Geometry, float DeltaTime)
     // Slate time keeps the reveal independent of slow motion and world pause.
     IntroTime += DeltaTime;
     SetRenderOpacity(FMath::SmoothStep(0.f, 0.5f, IntroTime));
-    DeathTitle->SetRenderOpacity(FMath::SmoothStep(0.18f, 0.76f, IntroTime));
+    TitleGroup->SetRenderOpacity(FMath::SmoothStep(0.18f, 0.76f, IntroTime));
     const float Fade = FMath::SmoothStep(0.62f, 1.15f, IntroTime);
-    Actions->SetRenderOpacity(Fade);
-    Actions->SetRenderTranslation(ActionsOrigin + FVector2D(0.f, 12.f * (1.f - Fade)));
+    MenuActions->SetRenderOpacity(Fade);
+    MenuActions->SetRenderTranslation(ActionsOrigin + FVector2D(0.f, 12.f * (1.f - Fade)));
     if (IntroTime >= 1.15f)
     {
-        Actions->SetIsEnabled(true);
+        MenuActions->SetIsEnabled(true);
         FirstRow->FocusButton();
     }
 }
@@ -189,7 +293,7 @@ FReply UArktikaPauseMenu::NativeOnPreviewKeyDown(const FGeometry& Geometry, cons
 
 FReply UArktikaPauseMenu::NativeOnMouseButtonDown(const FGeometry&, const FPointerEvent&)
 {
-    if (Actions->GetIsEnabled()) FirstRow->FocusButton();
+    if (MenuActions && MenuActions->GetIsEnabled() && FirstRow) FirstRow->FocusButton();
     return FReply::Handled();
 }
 

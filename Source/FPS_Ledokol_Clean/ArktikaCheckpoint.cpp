@@ -1,49 +1,36 @@
 #include "ArktikaCheckpoint.h"
+#include "ArktikaSaveGame.h"
 #include "Engine/GameInstance.h"
-#include "Misc/PackageName.h"
-#include "UObject/UnrealType.h"
 
 namespace ArktikaCheckpoint
 {
-    // GI_Arktika owns the Blueprint-only checkpoint and ST_CheckpointData.
     bool HasCheckpoint(UGameInstance* GI)
     {
-        const auto* Flag = FindFProperty<FBoolProperty>(GI->GetClass(), TEXT("HasCheckpoint"));
-        return Flag && Flag->GetPropertyValue_InContainer(GI);
+        const UArktikaSaveSubsystem* SaveSubsystem = GI ? GI->GetSubsystem<UArktikaSaveSubsystem>() : nullptr;
+        return SaveSubsystem && SaveSubsystem->HasCheckpoint();
     }
 
     FString CheckpointMap(UGameInstance* GI)
     {
-        if (!HasCheckpoint(GI)) return {};
-        const auto* Data = FindFProperty<FStructProperty>(GI->GetClass(), TEXT("CheckpointData"));
-        if (!Data) return {};
-        const void* Value = Data->ContainerPtrToValuePtr<void>(GI);
-        for (TFieldIterator<FProperty> It(Data->Struct); It; ++It)
-        {
-            // Blueprint struct members have a generated numeric and GUID suffix.
-            if (It->GetName() != TEXT("LevelName") && !It->GetName().StartsWith(TEXT("LevelName_"))) continue;
-            FString Level;
-            if (auto* Name = CastField<FNameProperty>(*It)) Level = Name->GetPropertyValue_InContainer(Value).ToString();
-            if (auto* Str = CastField<FStrProperty>(*It)) Level = Str->GetPropertyValue_InContainer(Value);
-            if (Level.IsEmpty()) return {};
-            const FString Map = TEXT("/Game/Root/Levels/") + FPackageName::GetShortName(Level);
-            if (!Map.Contains(TEXT("MainMenu")) && FPackageName::DoesPackageExist(Map)) return Map;
-        }
-        return {};
+        const UArktikaSaveSubsystem* SaveSubsystem = GI ? GI->GetSubsystem<UArktikaSaveSubsystem>() : nullptr;
+        return SaveSubsystem ? SaveSubsystem->GetCheckpointMapPath() : FString();
     }
-}
 
-bool ArktikaCheckpoint::Prepare(UGameInstance* GI, const FString& Map, ETravel Mode)
-{
-    if (!GI || Map.IsEmpty() || !FPackageName::DoesPackageExist(Map)) return false;
-    auto* Restore = FindFProperty<FBoolProperty>(GI->GetClass(), TEXT("LoadFromCheckpoint"));
-    if (!Restore) return false;
-    if (Mode == ETravel::Restart)
+    bool Prepare(UGameInstance* GI, const FString& Map, ETravel Mode)
     {
-        auto* Clear = GI->FindFunction(TEXT("ClearCheckpoint"));
-        if (!Clear || Clear->NumParms != 0) return false;
-        GI->ProcessEvent(Clear, nullptr);
+        UArktikaSaveSubsystem* SaveSubsystem = GI ? GI->GetSubsystem<UArktikaSaveSubsystem>() : nullptr;
+        if (!SaveSubsystem)
+        {
+            return false;
+        }
+
+        EArktikaTravelMode SaveMode = EArktikaTravelMode::Keep;
+        switch (Mode)
+        {
+        case ETravel::Restore: SaveMode = EArktikaTravelMode::Restore; break;
+        case ETravel::Restart: SaveMode = EArktikaTravelMode::Restart; break;
+        case ETravel::Keep:    SaveMode = EArktikaTravelMode::Keep;    break;
+        }
+        return SaveSubsystem->PrepareLevelTravel(Map, SaveMode);
     }
-    Restore->SetPropertyValue_InContainer(GI, Mode == ETravel::Restore);
-    return true;
 }
