@@ -118,6 +118,65 @@ public:
 	) const;
 
 	/**
+	 * Detailed precondition check that outputs the exact unmet world-state tags (expected vs actual)
+	 * or failed ProceduralConditionClass name, and logs a diagnostic warning when preconditions fail.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI")
+	bool AreActionPreconditionsMetDetailed(
+		const TMap<FGameplayTag, bool>& CurrentWorldState,
+		const UGOAPAction* Action,
+		FString& OutFailureDetails
+	) const;
+
+	/**
+	 * Formats all currently-true WorldState tags into a compact debug string for GOAP logging.
+	 */
+	UFUNCTION(BlueprintPure, Category = "GOAP AI")
+	static FString FormatWorldStateDebugString(const TMap<FGameplayTag, bool>& CurrentWorldState);
+
+	/**
+	 * Records an action failure reason and applies a temporary A* cost penalty to FailedAction
+	 * so the planner avoids blindly looping on the exact same failing plan.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI")
+	void RecordActionFailure(
+		const UGOAPAction* FailedAction,
+		const FString& FailureReason,
+		const TMap<FGameplayTag, bool>& CurrentWorldState,
+		float CooldownSeconds = 3.5f,
+		float CostPenalty = 3.0f
+	);
+
+	/**
+	 * Clears any active temporary failure penalty for ActionName (call when the action succeeds).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI")
+	void ClearActionFailurePenalty(FName ActionName);
+
+	/**
+	 * Records a newly committed plan signature and logs diagnostics whenever an identical plan
+	 * is rebuilt consecutively after a failure.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI")
+	void RecordPlanCommitted(
+		const UGOAPGoal* SelectedGoal,
+		const TArray<UGOAPAction*>& Plan,
+		const TMap<FGameplayTag, bool>& CurrentWorldState
+	);
+
+	/**
+	 * Finds a short lateral/backpedal NavMesh point (200-420 cm) so a bot can keep moving
+	 * while reloading on the move instead of standing frozen or looping back to distant cover.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Combat")
+	bool FindReloadEvadePosition(
+		AAIController* AIController,
+		AActor* ThreatActor,
+		float DesiredDistance,
+		FVector& OutMoveLocation
+	) const;
+
+	/**
 	 * Applies an action's Effects into CurrentWorldState after the action succeeds.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "GOAP AI")
@@ -299,6 +358,7 @@ public:
 
 	/**
 	 * Releases a claimed or occupied Smart Object slot back to USmartObjectSubsystem and invalidates ClaimHandle.
+	 * Verifies that the slot is still Claimed/Occupied and owned by this bot before calling MarkSlotAsFree().
 	 */
 	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP AI|SmartObject")
 	bool ReleaseSmartObjectClaim(
@@ -307,7 +367,19 @@ public:
 	);
 
 	/**
-	 * Returns true if ClaimHandle is valid and still active inside USmartObjectSubsystem.
+	 * Atomically invalidates ClaimHandle, aborts active GameplayBehaviors on the controlled pawn,
+	 * and releases the Smart Object slot ONLY if the task did not already free it (prevents double-release
+	 * on cancel, bot death, and level teardown).
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintPure = false, Category = "GOAP AI|SmartObject")
+	bool AbortAndReleaseSmartObject(
+		AAIController* AIController,
+		UPARAM(ref) FSmartObjectClaimHandle& ClaimHandle
+	);
+
+	/**
+	 * Returns true if ClaimHandle is valid, the slot is still Claimed/Occupied (not Free),
+	 * and it is owned by AIController's controlled pawn inside USmartObjectSubsystem.
 	 */
 	UFUNCTION(BlueprintPure, Category = "GOAP AI|SmartObject")
 	bool IsSmartObjectClaimValid(
@@ -437,7 +509,27 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "GOAP AI|Perception")
 	static void EmitCombatNoise(AActor* NoiseMaker, float Loudness = 1.0f, float MaxRange = 2200.0f);
 
+protected:
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
 private:
+	struct FGOAPActionFailurePenalty
+	{
+		double ExpireTime = 0.0;
+		float PenaltyCost = 0.0f;
+		int32 ConsecutiveFailures = 0;
+	};
+
+	TMap<FName, FGOAPActionFailurePenalty> ActiveActionPenalties;
+	FString LastCommittedPlanSignature;
+	double LastCommittedPlanTime = -100.0;
+	int32 ConsecutiveSamePlanCount = 0;
+	FName LastFailedActionName = NAME_None;
+	FString LastFailureReason;
+
+	double GetDiagnosticTimeSeconds() const;
+	float GetActiveActionFailurePenalty(FName ActionName) const;
+	bool IsClaimStillActiveAndOwned(const AAIController* AIController, const FSmartObjectClaimHandle& ClaimHandle) const;
 	static bool DoesWorldStateMatchEntry(const TMap<FGameplayTag, bool>& WorldState, const FGameplayTag& Tag, bool ExpectedValue);
 	static FString MakeStateKey(const TMap<FGameplayTag, bool>& State);
 	static FString MakeFactKey(const FGameplayTag& Tag, bool Value);

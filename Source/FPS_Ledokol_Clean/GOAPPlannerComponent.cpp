@@ -160,6 +160,46 @@ UGOAPPlannerComponent::UGOAPPlannerComponent()
 	PrimaryComponentTick.bCanEverTick = false;
 }
 
+void UGOAPPlannerComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (AAIController* OwnerController = Cast<AAIController>(GetOwner()))
+	{
+		UnregisterSquadMember(OwnerController);
+	}
+	ActiveActionPenalties.Empty();
+	Super::EndPlay(EndPlayReason);
+}
+
+double UGOAPPlannerComponent::GetDiagnosticTimeSeconds() const
+{
+	if (const UWorld* World = GetWorld())
+	{
+		return World->GetTimeSeconds();
+	}
+	return FPlatformTime::Seconds();
+}
+
+float UGOAPPlannerComponent::GetActiveActionFailurePenalty(FName ActionName) const
+{
+	if (ActionName.IsNone())
+	{
+		return 0.0f;
+	}
+
+	const FGOAPActionFailurePenalty* Entry = ActiveActionPenalties.Find(ActionName);
+	if (!Entry)
+	{
+		return 0.0f;
+	}
+
+	if (GetDiagnosticTimeSeconds() >= Entry->ExpireTime)
+	{
+		return 0.0f;
+	}
+
+	return FMath::Clamp(Entry->PenaltyCost, 0.0f, 10.0f);
+}
+
 bool UGOAPPlannerComponent::DoesWorldStateMatchEntry(
 	const TMap<FGameplayTag, bool>& WorldState,
 	const FGameplayTag& Tag,
@@ -294,6 +334,169 @@ bool UGOAPPlannerComponent::AreActionPreconditionsMet(
 	}
 
 	return PassesProceduralCheck(Action, CurrentWorldState);
+}
+
+FString UGOAPPlannerComponent::FormatWorldStateDebugString(const TMap<FGameplayTag, bool>& CurrentWorldState)
+{
+	TArray<FString> TrueTags;
+	for (const TPair<FGameplayTag, bool>& Pair : CurrentWorldState)
+	{
+		if (Pair.Value && Pair.Key.IsValid())
+		{
+			TrueTags.Add(Pair.Key.ToString());
+		}
+	}
+	TrueTags.Sort();
+	return TrueTags.Num() > 0 ? FString::Join(TrueTags, TEXT(", ")) : TEXT("<none>");
+}
+
+bool UGOAPPlannerComponent::AreActionPreconditionsMetDetailed(
+	const TMap<FGameplayTag, bool>& CurrentWorldState,
+	const UGOAPAction* Action,
+	FString& OutFailureDetails) const
+{
+	OutFailureDetails.Reset();
+
+	if (!IsValid(Action))
+	{
+		OutFailureDetails = TEXT("Action is null/invalid");
+		return false;
+	}
+
+	const FString ActionLabel = Action->ActionName.IsNone() ? Action->GetName() : Action->ActionName.ToString();
+	TArray<FString> FailedReasons;
+
+	for (const TPair<FGameplayTag, bool>& Precond : Action->Preconditions)
+	{
+		const bool* Found = CurrentWorldState.Find(Precond.Key);
+		const bool ActualValue = Found ? *Found : false;
+		if (ActualValue != Precond.Value)
+		{
+			FailedReasons.Add(FString::Printf(
+				TEXT("%s (expected=%s, actual=%s%s)"),
+				*Precond.Key.ToString(),
+				Precond.Value ? TEXT("true") : TEXT("false"),
+				ActualValue ? TEXT("true") : TEXT("false"),
+				Found ? TEXT("") : TEXT("/missing")));
+		}
+	}
+
+	if (FailedReasons.Num() == 0 && !PassesProceduralCheck(Action, CurrentWorldState))
+	{
+		const FString CheckName = Action->ProceduralConditionClass
+			? Action->ProceduralConditionClass->GetName()
+			: TEXT("UnknownProceduralCheck");
+		FailedReasons.Add(FString::Printf(TEXT("ProceduralCheck(%s) returned false"), *CheckName));
+	}
+
+	if (FailedReasons.Num() > 0)
+	{
+		OutFailureDetails = FString::Join(FailedReasons, TEXT("; "));
+		const FString OwnerLabel = GetOwner() ? GetOwner()->GetName() : TEXT("NoOwner");
+		UE_LOG(LogGOAPPlanner, Warning,
+			TEXT("[GOAP Precond FAIL] Bot=%s Action=%s Unmet=[%s] WorldTrue=[%s]"),
+			*OwnerLabel,
+			*ActionLabel,
+			*OutFailureDetails,
+			*FormatWorldStateDebugString(CurrentWorldState));
+		return false;
+	}
+
+	return true;
+}
+
+void UGOAPPlannerComponent::RecordActionFailure(
+	const UGOAPAction* FailedAction,
+	const FString& FailureReason,
+	const TMap<FGameplayTag, bool>& CurrentWorldState,
+	float CooldownSeconds,
+	float CostPenalty)
+{
+	const FName ActName = IsValid(FailedAction)
+		? (FailedAction->ActionName.IsNone() ? FailedAction->GetFName() : FailedAction->ActionName)
+		: FName(TEXT("None"));
+	const double Now = GetDiagnosticTimeSeconds();
+
+	LastFailedActionName = ActName;
+	LastFailureReason = FailureReason;
+
+	int32 FailCount = 1;
+	float AppliedPenalty = 0.0f;
+
+	if (!ActName.IsNone() && ActName != FName(TEXT("None")) && CooldownSeconds > 0.0f && CostPenalty > 0.0f)
+	{
+		FGOAPActionFailurePenalty& Entry = ActiveActionPenalties.FindOrAdd(ActName);
+		if (Now < Entry.ExpireTime)
+		{
+			Entry.ConsecutiveFailures += 1;
+			Entry.PenaltyCost = FMath::Min(10.0f, Entry.PenaltyCost + CostPenalty);
+		}
+		else
+		{
+			Entry.ConsecutiveFailures = 1;
+			Entry.PenaltyCost = FMath::Min(10.0f, CostPenalty);
+		}
+		Entry.ExpireTime = Now + FMath::Max(0.25f, CooldownSeconds);
+		FailCount = Entry.ConsecutiveFailures;
+		AppliedPenalty = Entry.PenaltyCost;
+	}
+
+	const FString OwnerLabel = GetOwner() ? GetOwner()->GetName() : TEXT("NoOwner");
+	UE_LOG(LogGOAPPlanner, Warning,
+		TEXT("[GOAP ActionFail] Bot=%s Action=%s Reason=[%s] Consecutive=%d Penalty=+%.2f WorldTrue=[%s]"),
+		*OwnerLabel,
+		*ActName.ToString(),
+		*FailureReason,
+		FailCount,
+		AppliedPenalty,
+		*FormatWorldStateDebugString(CurrentWorldState));
+}
+
+void UGOAPPlannerComponent::ClearActionFailurePenalty(FName ActionName)
+{
+	if (!ActionName.IsNone())
+	{
+		ActiveActionPenalties.Remove(ActionName);
+	}
+	if (ActionName == LastFailedActionName)
+	{
+		LastFailedActionName = NAME_None;
+		LastFailureReason.Reset();
+	}
+}
+
+void UGOAPPlannerComponent::RecordPlanCommitted(
+	const UGOAPGoal* SelectedGoal,
+	const TArray<UGOAPAction*>& Plan,
+	const TMap<FGameplayTag, bool>& CurrentWorldState)
+{
+	const FString GoalLabel = IsValid(SelectedGoal)
+		? (SelectedGoal->GoalName.IsNone() ? SelectedGoal->GetName() : SelectedGoal->GoalName.ToString())
+		: TEXT("<NoGoal>");
+	const FString PlanStr = FormatPlanDebugString(Plan);
+	const FString Signature = FString::Printf(TEXT("%s: %s"), *GoalLabel, *PlanStr);
+	const double Now = GetDiagnosticTimeSeconds();
+
+	if (Signature == LastCommittedPlanSignature && (Now - LastCommittedPlanTime) <= 8.0)
+	{
+		++ConsecutiveSamePlanCount;
+		const FString OwnerLabel = GetOwner() ? GetOwner()->GetName() : TEXT("NoOwner");
+		UE_LOG(LogGOAPPlanner, Warning,
+			TEXT("[GOAP RepeatPlan x%d] Bot=%s Plan=[%s] LastFail=%s:[%s] WorldTrue=[%s]"),
+			ConsecutiveSamePlanCount,
+			*OwnerLabel,
+			*Signature,
+			*LastFailedActionName.ToString(),
+			*LastFailureReason,
+			*FormatWorldStateDebugString(CurrentWorldState));
+	}
+	else
+	{
+		LastCommittedPlanSignature = Signature;
+		ConsecutiveSamePlanCount = 1;
+	}
+
+	LastCommittedPlanTime = Now;
 }
 
 void UGOAPPlannerComponent::ApplyActionEffects(
@@ -728,14 +931,24 @@ bool UGOAPPlannerComponent::FindTacticalCoverPoint(
 			}
 
 			// Check crouch/chest-height line of sight from Threat to Candidate:
-			// A blocking hit against world geometry means this spot is behind cover!
+			// A blocking hit at Z+45 (crouch cover) or Z+70 means this spot shields the bot behind cover!
+			const FVector CrouchEye = NavLoc + FVector(0.0f, 0.0f, 45.0f);
 			const FVector CoverEye = NavLoc + FVector(0.0f, 0.0f, 70.0f);
-			FHitResult Hit;
-			const bool bBlocked = World->LineTraceSingleByChannel(Hit, ThreatEye, CoverEye, ECC_Visibility, TraceParams);
-			if (!bBlocked)
+			FHitResult HitLow;
+			const bool bBlockedLow = World->LineTraceSingleByChannel(HitLow, ThreatEye, CrouchEye, ECC_Visibility, TraceParams);
+			FHitResult HitMid;
+			const bool bBlockedMid = World->LineTraceSingleByChannel(HitMid, ThreatEye, CoverEye, ECC_Visibility, TraceParams);
+			if (!bBlockedLow && !bBlockedMid)
 			{
 				continue;
 			}
+
+			// Check if the bot can peek over waist-high cover (Z+92) to return fire with AttackFromCover
+			// instead of hiding behind a completely blind wall!
+			const FVector PeekEye = NavLoc + FVector(0.0f, 0.0f, 92.0f);
+			FHitResult HitPeek;
+			const bool bCanPeekShoot = !World->LineTraceSingleByChannel(HitPeek, PeekEye, ThreatEye, ECC_Visibility, TraceParams);
+			const float PeekCoverBonus = bCanPeekShoot ? 260.0f : 0.0f;
 
 			// Anti-crowding: penalize cover spots already occupied/crowded by squadmates
 			float AllyCrowdPenalty = 0.0f;
@@ -749,8 +962,8 @@ bool UGOAPPlannerComponent::FindTacticalCoverPoint(
 			}
 
 			const float DistFromPawn = FVector::Dist2D(PawnLoc, NavLoc);
-			// Prefer close cover that still keeps healthy separation from the threat and spreads the squad out
-			const float Score = (DistToThreat * 0.35f) - DistFromPawn - AllyCrowdPenalty;
+			// Prefer close, shootable cover that keeps healthy separation from the threat and spreads the squad out
+			const float Score = (DistToThreat * 0.35f) + PeekCoverBonus - DistFromPawn - AllyCrowdPenalty;
 			if (Score > BestScore)
 			{
 				BestScore = Score;
@@ -793,12 +1006,18 @@ bool UGOAPPlannerComponent::HasClearLineOfSight(
 
 	FHitResult Hit;
 	const bool bHit = World->LineTraceSingleByChannel(Hit, Start, End, ECC_Visibility, Params);
-	if (!bHit)
+	if (!bHit || Hit.GetActor() == TargetActor)
 	{
 		return true;
 	}
 
-	return Hit.GetActor() == TargetActor;
+	// Allow honest standing/peek sightline over low waist-high cover (Z+92 -> Target Z+50);
+	// tall walls still block this trace so bots never fire through solid obstacles.
+	const FVector PeekStart = ControlledPawn->GetActorLocation() + FVector(0.0f, 0.0f, 92.0f);
+	const FVector PeekEnd = TargetActor->GetActorLocation() + FVector(0.0f, 0.0f, 50.0f);
+	FHitResult PeekHit;
+	const bool bPeekHit = World->LineTraceSingleByChannel(PeekHit, PeekStart, PeekEnd, ECC_Visibility, Params);
+	return !bPeekHit || PeekHit.GetActor() == TargetActor;
 }
 
 bool UGOAPPlannerComponent::FindFlankPosition(
@@ -1195,10 +1414,27 @@ bool UGOAPPlannerComponent::FindFlankAdvancePosition(
 				FHitResult Hit;
 				const bool bOccluded = World->LineTraceSingleByChannel(Hit, CandEye, TargetEye, ECC_Visibility, TraceParams);
 
-				// When already near shotgun range, prefer clear LOS to blast from the flank;
-				// when still far away (> 650cm), prefer occluded side-cover stepping stones!
+				// When already within striking distance of shotgun range, strongly prioritize spots that land
+				// inside PreferredMaxRange WITH clear LOS so AttackCloseRange preconditions succeed immediately;
+				// when still far away, prefer occluded side-cover stepping stones!
 				float SightBonus = 0.0f;
-				if (DistToTarget <= PreferredMaxRange + 120.0f)
+				if (CurrentDist <= PreferredMaxRange + 350.0f)
+				{
+					const bool bWithinShotgunBand = (DistToTarget <= PreferredMaxRange && DistToTarget >= 180.0f);
+					if (!bOccluded && bWithinShotgunBand)
+					{
+						SightBonus = 520.0f;
+					}
+					else if (!bOccluded)
+					{
+						SightBonus = 220.0f;
+					}
+					else
+					{
+						SightBonus = -260.0f;
+					}
+				}
+				else if (DistToTarget <= PreferredMaxRange + 120.0f)
 				{
 					SightBonus = bOccluded ? -220.0f : 320.0f;
 				}
@@ -1681,6 +1917,72 @@ bool UGOAPPlannerComponent::ClaimSmartObjectOnActor(
 	return true;
 }
 
+bool UGOAPPlannerComponent::IsClaimStillActiveAndOwned(
+	const AAIController* AIController,
+	const FSmartObjectClaimHandle& ClaimHandle) const
+{
+	if (!ClaimHandle.IsValid() || !IsValid(AIController))
+	{
+		return false;
+	}
+
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(World) || World->bIsTearingDown || World->IsUnreachable())
+	{
+		return false;
+	}
+
+	USmartObjectSubsystem* SmartObjectSubsystem = USmartObjectSubsystem::GetCurrent(World);
+	if (!IsValid(SmartObjectSubsystem))
+	{
+		return false;
+	}
+
+	if (!SmartObjectSubsystem->IsClaimedSmartObjectValid(ClaimHandle) ||
+		!SmartObjectSubsystem->IsSmartObjectSlotValid(ClaimHandle.SlotHandle))
+	{
+		return false;
+	}
+
+	const ESmartObjectSlotState SlotState = SmartObjectSubsystem->GetSlotState(ClaimHandle.SlotHandle);
+	if (SlotState != ESmartObjectSlotState::Claimed && SlotState != ESmartObjectSlotState::Occupied)
+	{
+		return false;
+	}
+
+	// Verify ownership via slot UserData so a stale handle can never touch a slot reclaimed by another bot!
+	const APawn* ControlledPawn = AIController->GetPawn();
+	bool bOwnershipMatches = true;
+	const bool bReadOk = SmartObjectSubsystem->ReadSlotData(
+		ClaimHandle.SlotHandle,
+		[ControlledPawn, &bOwnershipMatches](FConstSmartObjectSlotView SlotView)
+		{
+			if (!SlotView.IsValid())
+			{
+				bOwnershipMatches = false;
+				return;
+			}
+			const ESmartObjectSlotState ViewState = SlotView.GetState();
+			if (ViewState != ESmartObjectSlotState::Claimed && ViewState != ESmartObjectSlotState::Occupied)
+			{
+				bOwnershipMatches = false;
+				return;
+			}
+			if (IsValid(ControlledPawn))
+			{
+				if (const FSmartObjectActorUserData* ActorUser = SlotView.GetUserData().GetPtr<FSmartObjectActorUserData>())
+				{
+					if (ActorUser->UserActor.IsValid() && ActorUser->UserActor.Get() != ControlledPawn)
+					{
+						bOwnershipMatches = false;
+					}
+				}
+			}
+		});
+
+	return bReadOk && bOwnershipMatches;
+}
+
 bool UGOAPPlannerComponent::ReleaseSmartObjectClaim(
 	AAIController* AIController,
 	FSmartObjectClaimHandle& ClaimHandle)
@@ -1690,39 +1992,60 @@ bool UGOAPPlannerComponent::ReleaseSmartObjectClaim(
 		return false;
 	}
 
-	bool bReleased = false;
-	if (IsValid(AIController))
+	// Copy and immediately invalidate the caller's handle FIRST to guarantee re-entrancy safety!
+	const FSmartObjectClaimHandle LocalHandle = ClaimHandle;
+	ClaimHandle.Invalidate();
+
+	if (!IsClaimStillActiveAndOwned(AIController, LocalHandle))
 	{
-		if (UWorld* World = AIController->GetWorld())
-		{
-			if (USmartObjectSubsystem* SmartObjectSubsystem = USmartObjectSubsystem::GetCurrent(World))
-			{
-				bReleased = SmartObjectSubsystem->MarkSlotAsFree(ClaimHandle);
-			}
-		}
+		UE_LOG(LogGOAPPlanner, Verbose,
+			TEXT("[SmartObject] Skipped redundant MarkSlotAsFree on already-free/unowned/tearing-down handle for %s"),
+			IsValid(AIController) ? *AIController->GetName() : TEXT("NullController"));
+		return false;
 	}
 
+	UWorld* World = AIController->GetWorld();
+	USmartObjectSubsystem* SmartObjectSubsystem = IsValid(World) ? USmartObjectSubsystem::GetCurrent(World) : nullptr;
+	if (!IsValid(SmartObjectSubsystem))
+	{
+		return false;
+	}
+
+	return SmartObjectSubsystem->MarkSlotAsFree(LocalHandle);
+}
+
+bool UGOAPPlannerComponent::AbortAndReleaseSmartObject(
+	AAIController* AIController,
+	FSmartObjectClaimHandle& ClaimHandle)
+{
+	// 1. Copy and invalidate caller's handle BEFORE stopping behaviors so any synchronous
+	//    OnSmartObjectTaskFinished callback cannot re-enter and double-release!
+	const FSmartObjectClaimHandle LocalHandle = ClaimHandle;
 	ClaimHandle.Invalidate();
-	return bReleased;
+
+	if (!IsValid(AIController))
+	{
+		return false;
+	}
+
+	// 2. Abort active GameplayBehavior first: if UAITask_UseGameplayBehaviorSmartObject was running,
+	//    its OnDestroy() cleanly calls MarkSlotAsFree() exactly once!
+	if (APawn* ControlledPawn = AIController->GetPawn())
+	{
+		StopActiveGameplayBehaviors(ControlledPawn);
+	}
+
+	// 3. Only if the slot is STILL claimed and owned by us (e.g. bot aborted/died during approach
+	//    before UAITask started), release it cleanly here.
+	FSmartObjectClaimHandle RemainingHandle = LocalHandle;
+	return ReleaseSmartObjectClaim(AIController, RemainingHandle);
 }
 
 bool UGOAPPlannerComponent::IsSmartObjectClaimValid(
 	AAIController* AIController,
 	const FSmartObjectClaimHandle& ClaimHandle) const
 {
-	if (!ClaimHandle.IsValid() || !IsValid(AIController))
-	{
-		return false;
-	}
-
-	UWorld* World = AIController->GetWorld();
-	if (!IsValid(World))
-	{
-		return false;
-	}
-
-	USmartObjectSubsystem* SmartObjectSubsystem = USmartObjectSubsystem::GetCurrent(World);
-	return IsValid(SmartObjectSubsystem) && SmartObjectSubsystem->IsClaimedSmartObjectValid(ClaimHandle);
+	return IsClaimStillActiveAndOwned(AIController, ClaimHandle);
 }
 
 bool UGOAPPlannerComponent::GetClaimedSmartObjectSlotTransform(
@@ -2351,6 +2674,105 @@ void UGOAPPlannerComponent::EmitCombatNoise(AActor* NoiseMaker, float Loudness, 
 	);
 }
 
+bool UGOAPPlannerComponent::FindReloadEvadePosition(
+	AAIController* AIController,
+	AActor* ThreatActor,
+	float DesiredDistance,
+	FVector& OutMoveLocation) const
+{
+	OutMoveLocation = FVector::ZeroVector;
+	if (!IsValid(AIController))
+	{
+		return false;
+	}
+
+	APawn* ControlledPawn = AIController->GetPawn();
+	UWorld* World = AIController->GetWorld();
+	if (!IsValid(ControlledPawn) || !IsValid(World))
+	{
+		return false;
+	}
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!IsValid(NavSys))
+	{
+		return false;
+	}
+
+	const FVector PawnLoc = ControlledPawn->GetActorLocation();
+	const bool bHasThreat = IsValid(ThreatActor);
+	const FVector ThreatLoc = bHasThreat ? ThreatActor->GetActorLocation() : (PawnLoc + ControlledPawn->GetActorForwardVector() * 400.0f);
+	const FVector AwayDir = FVector(PawnLoc.X - ThreatLoc.X, PawnLoc.Y - ThreatLoc.Y, 0.0f).GetSafeNormal();
+	const FVector RightDir = FVector(-AwayDir.Y, AwayDir.X, 0.0f);
+	const float StepDist = FMath::Clamp(DesiredDistance, 220.0f, 460.0f);
+	const int32 PrefSign = GetAssignedSquadFlankSign(AIController);
+
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(GOAPReloadEvade), true);
+	TraceParams.AddIgnoredActor(ControlledPawn);
+	if (bHasThreat)
+	{
+		TraceParams.AddIgnoredActor(ThreatActor);
+	}
+	const FVector ThreatEye = ThreatLoc + FVector(0.0f, 0.0f, 65.0f);
+
+	// Candidate short evasive angles: back-diagonal, pure lateral strafe, and pure backpedal
+	const FVector CandidateDirs[] = {
+		(AwayDir * 0.7f + RightDir * 0.7f).GetSafeNormal(),
+		(AwayDir * 0.7f - RightDir * 0.7f).GetSafeNormal(),
+		RightDir,
+		-RightDir,
+		AwayDir
+	};
+
+	bool bFound = false;
+	float BestScore = -FLT_MAX;
+	FVector BestLoc = FVector::ZeroVector;
+
+	for (const FVector& Dir : CandidateDirs)
+	{
+		for (const float Scale : { 1.0f, 0.7f })
+		{
+			const FVector Sample = PawnLoc + Dir * (StepDist * Scale);
+			FNavLocation NavPt;
+			if (!NavSys->ProjectPointToNavigation(Sample, NavPt, FVector(100.0f, 100.0f, 180.0f)))
+			{
+				continue;
+			}
+
+			const FVector Cand = NavPt.Location;
+			const float MoveDist = FVector::Dist2D(PawnLoc, Cand);
+			if (MoveDist < 140.0f)
+			{
+				continue;
+			}
+
+			const float NewDist = FVector::Dist2D(Cand, ThreatLoc);
+			const float OldDist = FVector::Dist2D(PawnLoc, ThreatLoc);
+			const float DistGain = FMath::Clamp(NewDist - OldDist, -150.0f, 350.0f);
+			const float SideMatch = (PrefSign != 0) ? (FVector::DotProduct(Dir, RightDir) * static_cast<float>(PrefSign) * 90.0f) : 0.0f;
+
+			FHitResult Hit;
+			const bool bOccluded = bHasThreat && World->LineTraceSingleByChannel(Hit, ThreatEye, Cand + FVector(0.0f, 0.0f, 65.0f), ECC_Visibility, TraceParams);
+			const float CoverBonus = bOccluded ? 180.0f : 0.0f;
+
+			const float Score = DistGain * 0.9f + CoverBonus + SideMatch + MoveDist * 0.15f;
+			if (Score > BestScore)
+			{
+				BestScore = Score;
+				BestLoc = Cand;
+				bFound = true;
+			}
+		}
+	}
+
+	if (bFound)
+	{
+		OutMoveLocation = BestLoc;
+		return true;
+	}
+	return false;
+}
+
 bool UGOAPPlannerComponent::BuildPlan(
 	const TMap<FGameplayTag, bool>& CurrentWorldState,
 	const TMap<FGameplayTag, bool>& GoalState,
@@ -2370,9 +2792,12 @@ bool UGOAPPlannerComponent::BuildPlan(
 		return false;
 	}
 
-	// Pre-filter valid actions, evaluate procedural checks, and build admissible heuristic tables.
+	// Pre-filter valid actions, evaluate procedural checks, and build admissible heuristic tables
+	// using effective costs (BaseCost + temporary failure penalty backoff).
 	TArray<UGOAPAction*> ValidActions;
+	TArray<float> ValidActionCosts;
 	ValidActions.Reserve(AvailableActions.Num());
+	ValidActionCosts.Reserve(AvailableActions.Num());
 
 	TMap<FString, float> MinCostPerFact;
 	float MinActionCost = FLT_MAX;
@@ -2393,7 +2818,9 @@ bool UGOAPPlannerComponent::BuildPlan(
 			continue;
 		}
 
-		const float StepCost = FMath::Max(0.01f, Action->BaseCost);
+		const FName ActName = Action->ActionName.IsNone() ? Action->GetFName() : Action->ActionName;
+		const float Penalty = GetActiveActionFailurePenalty(ActName);
+		const float StepCost = FMath::Max(0.01f, Action->BaseCost + Penalty);
 		MinActionCost = FMath::Min(MinActionCost, StepCost);
 		MaxEffectsPerAction = FMath::Max(MaxEffectsPerAction, Action->Effects.Num());
 
@@ -2411,6 +2838,7 @@ bool UGOAPPlannerComponent::BuildPlan(
 		}
 
 		ValidActions.Add(Action);
+		ValidActionCosts.Add(StepCost);
 	}
 
 	if (ValidActions.Num() == 0)
@@ -2522,8 +2950,9 @@ bool UGOAPPlannerComponent::BuildPlan(
 		// Copy current required conditions before Nodes potentially reallocates.
 		const TMap<FGameplayTag, bool> CurrentRequired = Nodes[CurrentNodeIdx].RequiredConditions;
 
-		for (UGOAPAction* Action : ValidActions)
+		for (int32 ActionIdx = 0; ActionIdx < ValidActions.Num(); ++ActionIdx)
 		{
+			UGOAPAction* Action = ValidActions[ActionIdx];
 			// 1. Relevance & clobber-conflict check against ALL CurrentRequired conditions.
 			//    Checking against the full CurrentRequired set guarantees an earlier action
 			//    cannot silently destroy an already-satisfied precondition or goal condition!
@@ -2590,7 +3019,7 @@ bool UGOAPPlannerComponent::BuildPlan(
 				continue;
 			}
 
-			const float StepCost = FMath::Max(0.01f, Action->BaseCost);
+			const float StepCost = ValidActionCosts[ActionIdx];
 			const float NewG = CurrentG + StepCost;
 
 			if (const float* PrevBestG = BestCostPerState.Find(NextStateKey))

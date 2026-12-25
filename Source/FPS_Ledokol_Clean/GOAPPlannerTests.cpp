@@ -450,6 +450,75 @@ bool FGOAPTest_EdgeCases::RunTest(const FString& Parameters)
 		Planner->ClaimSmartObjectOnActor(nullptr, nullptr, InvalidClaim, DummyXf));
 	TestFalse(TEXT("ReleaseSmartObjectClaim returns false for invalid handle"),
 		Planner->ReleaseSmartObjectClaim(nullptr, InvalidClaim));
+	TestFalse(TEXT("AbortAndReleaseSmartObject returns false for invalid handle"),
+		Planner->AbortAndReleaseSmartObject(nullptr, InvalidClaim));
+	return true;
+}
+
+// =============================================================================
+// Test 7B: Detailed Precondition Diagnostics & Failure-Penalty Backoff
+// =============================================================================
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FGOAPTest_DiagnosticsAndPenaltyBackoff,
+	"FPS_Ledokol_Clean.GOAP.DiagnosticsAndPenaltyBackoff",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FGOAPTest_DiagnosticsAndPenaltyBackoff::RunTest(const FString& Parameters)
+{
+	using namespace GOAPPlannerTestHelpers;
+
+	const FGameplayTag T_Loaded = Tag(TEXT("World.WeaponLoaded"));
+	const FGameplayTag T_InCover = Tag(TEXT("World.InCover"));
+	const FGameplayTag T_HasCover = Tag(TEXT("World.HasCoverNearby"));
+	const FGameplayTag T_HasLOS = Tag(TEXT("World.HasLineOfSight"));
+	const FGameplayTag T_TargetDead = Tag(TEXT("World.TargetDead"));
+
+	UGOAPPlannerComponent* Planner = NewObject<UGOAPPlannerComponent>(GetTransientPackage());
+
+	UGOAPAction* MoveToCover = MakeAction(TEXT("MoveToCover"), 1.6f, { { T_HasCover, true } }, { { T_InCover, true } });
+	UGOAPAction* AttackFromCover = MakeAction(TEXT("AttackFromCover"), 1.0f, { { T_Loaded, true }, { T_InCover, true }, { T_HasLOS, true } }, { { T_TargetDead, true } });
+	UGOAPAction* AttackStanding = MakeAction(TEXT("AttackStanding"), 3.2f, { { T_Loaded, true }, { T_HasLOS, true } }, { { T_TargetDead, true } });
+
+	// 1. Detailed precondition failure reports exact unmet tags
+	TMap<FGameplayTag, bool> NoLosCoverState = {
+		{ T_Loaded, true },
+		{ T_InCover, true },
+		{ T_HasLOS, false }
+	};
+	FString Details;
+	TestFalse(TEXT("AttackFromCover must fail when HasLineOfSight=false"),
+		Planner->AreActionPreconditionsMetDetailed(NoLosCoverState, AttackFromCover, Details));
+	TestTrue(TEXT("Failure details must name World.HasLineOfSight"), Details.Contains(TEXT("World.HasLineOfSight")));
+	TestTrue(TEXT("Failure details must include expected=true"), Details.Contains(TEXT("expected=true")));
+	TestTrue(TEXT("Failure details must include actual=false"), Details.Contains(TEXT("actual=false")));
+
+	// 2. Without failure penalty, [MoveToCover -> AttackFromCover] (2.6) beats [AttackStanding] (3.2)
+	TMap<FGameplayTag, bool> OpenState = {
+		{ T_Loaded, true },
+		{ T_InCover, false },
+		{ T_HasCover, true },
+		{ T_HasLOS, true }
+	};
+	TMap<FGameplayTag, bool> GoalState = { { T_TargetDead, true } };
+	TArray<UGOAPAction*> Plan;
+	TestTrue(TEXT("Initial plan builds"), Planner->BuildPlan(OpenState, GoalState, { MoveToCover, AttackFromCover, AttackStanding }, Plan));
+	TestEqual(TEXT("Initial plan picks cheaper 2-step cover route"), Plan.Num(), 2);
+
+	// 3. After recording AttackFromCover failure, penalty (+3.0) shifts A* to [AttackStanding] (3.2 < 5.6)
+	Planner->RecordActionFailure(AttackFromCover, Details, NoLosCoverState, 5.0f, 3.0f);
+	TArray<UGOAPAction*> BackoffPlan;
+	TestTrue(TEXT("Backoff plan builds"), Planner->BuildPlan(OpenState, GoalState, { MoveToCover, AttackFromCover, AttackStanding }, BackoffPlan));
+	TestEqual(TEXT("Backoff plan switches to 1-step AttackStanding"), BackoffPlan.Num(), 1);
+	if (BackoffPlan.Num() == 1)
+	{
+		TestEqual(TEXT("Backoff action is AttackStanding"), BackoffPlan[0]->ActionName, FName(TEXT("AttackStanding")));
+	}
+
+	// 4. Clearing penalty restores original cheapest plan
+	Planner->ClearActionFailurePenalty(FName(TEXT("AttackFromCover")));
+	TArray<UGOAPAction*> RestoredPlan;
+	TestTrue(TEXT("Restored plan builds"), Planner->BuildPlan(OpenState, GoalState, { MoveToCover, AttackFromCover, AttackStanding }, RestoredPlan));
+	TestEqual(TEXT("Restored plan returns to 2-step cover route"), RestoredPlan.Num(), 2);
 	return true;
 }
 
